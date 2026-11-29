@@ -20,6 +20,7 @@ const { getStorage } = require("firebase-admin/storage");
 initializeApp();
 
 const firestore = getFirestore();
+const { SHARP_RISE_INVITE_CODE, readSharpRiseTeamId, readSharpRiseMember } = require("./sharpRiseMembership");
 const { createYoutubeUploadAccess, isUploadMember, syncYoutubeUploadMember } = require("./youtubeUploadAccess");
 const youtubeAccess = createYoutubeUploadAccess({ firestore, HttpsError });
 exports.getYoutubeUploadAccess = onCall(
@@ -147,7 +148,6 @@ exports.cleanupExpiredTacticalNoteUploads = onSchedule({
 }, tacticalNotes.cleanupExpiredUploads);
 const DEFAULT_MAX_TEAMS_PER_USER = 5;
 const SHARP_RISE_MAX_TEAMS_PER_USER = 100;
-const SHARP_RISE_INVITE_CODE = "AWUH95";
 const MEMBER_MANAGER_ROLES = new Set(["owner", "admin", "staff"]);
 const ACCOUNT_DELETION_REAUTH_MAX_AGE_SECONDS = 5 * 60;
 const DELETED_USER_UID = "deleted_user";
@@ -1665,19 +1665,10 @@ exports.joinTeamWithInvite = onCall(
         let isSharpRiseMember = inviteCode === SHARP_RISE_INVITE_CODE;
 
         if (!isSharpRiseMember) {
-          const sharpRiseInviteSnap = await transaction.get(
-            firestore.collection("invites").doc(SHARP_RISE_INVITE_CODE),
-          );
-          const sharpRiseTeamId = sharpRiseInviteSnap.data()?.teamId;
+          const sharpRiseTeamId = await readSharpRiseTeamId(firestore, transaction);
 
-          if (typeof sharpRiseTeamId === "string" && sharpRiseTeamId) {
-            const sharpRiseMemberSnap = await transaction.get(
-              firestore
-                .collection("teams")
-                .doc(sharpRiseTeamId)
-                .collection("members")
-                .doc(uid),
-            );
+          if (sharpRiseTeamId) {
+            const sharpRiseMemberSnap = await readSharpRiseMember(firestore, transaction, sharpRiseTeamId, uid);
             isSharpRiseMember = sharpRiseMemberSnap.exists;
           }
         }
