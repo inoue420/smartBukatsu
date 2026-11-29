@@ -11,6 +11,9 @@ const member = `${team}/members/${uid}`;
 const user = `users/${uid}`;
 const confirmation = `${config}/adultConfirmations/${uid}`;
 const scoped = `${config}/teams/${teamId}/adultConfirmations/${uid}`;
+const otherTeamId = "coached-team";
+const otherTeam = `teams/${otherTeamId}`;
+const otherMember = `${otherTeam}/members/${uid}`;
 
 function fixture() {
   const docs = new Map([
@@ -46,8 +49,9 @@ function fixture() {
   return { docs, reads, writes, sync, access, request };
 }
 
-test("only a current coach or guardian with a server-managed registration may upload", async () => {
+test("a current debug team coach or guardian may upload based on their live role", async () => {
   const { docs, access, request } = fixture();
+  docs.delete(confirmation);
   for (const role of ["owner", "admin", "guardian", "staff", "captain", "member", "alumni", "unknown"]) {
     docs.set(member, { role });
     assert.deepEqual(await access(request), { allowed: ["owner", "admin", "guardian"].includes(role) }, role);
@@ -101,14 +105,14 @@ test("out-of-order membership events reconcile the latest roster and ignore unre
   assert.deepEqual(writes, [scoped, confirmation]);
 });
 
-test("the original pilot registration works during rollout; a scoped denial takes precedence", async () => {
+test("old registration data is independent of the new automatic role-based check", async () => {
   const { docs, access, request } = fixture();
   assert.deepEqual(await access(request), { allowed: true });
   docs.set(scoped, { teamId, adultConfirmed: false });
-  assert.deepEqual(await access(request), { allowed: false });
-  docs.delete(confirmation);
-  docs.set(scoped, { teamId, adultConfirmed: true });
   assert.deepEqual(await access(request), { allowed: true });
+  docs.set(member, { role: "member" });
+  docs.set(scoped, { teamId, adultConfirmed: true });
+  assert.deepEqual(await access(request), { allowed: false });
 });
 
 test("another team's registration for the same UID cannot grant access and survives pilot revocation", async () => {
@@ -116,7 +120,9 @@ test("another team's registration for the same UID cannot grant access and survi
   const other = `${config}/teams/other/adultConfirmations/${uid}`;
   docs.set(other, { teamId: "other", adultConfirmed: true });
   docs.delete(confirmation);
+  docs.set(member, { role: "staff" });
   assert.deepEqual(await access(request), { allowed: false });
+  docs.set(member, { role: "guardian" });
   await sync();
   assert.deepEqual(await access(request), { allowed: true });
   docs.set(member, { role: "staff" });
@@ -125,15 +131,12 @@ test("another team's registration for the same UID cannot grant access and survi
   assert.deepEqual(docs.get(other), { teamId: "other", adultConfirmed: true });
 });
 
-test("checks membership, current selection and confirmation again after access was granted", async () => {
+test("checks pilot settings, membership and current selection again after access was granted", async () => {
   for (const [path, replacement] of [
-    [invite, { teamId: "another-team" }], [invite, null], [config, null],
+    [invite, { teamId: "another-team" }], [invite, { teamId: "malformed/id" }], [invite, null], [config, null],
     [user, { activeTeamId: "another-team" }], [user, null],
     [team, null], [team, { membershipBatchPending: true }],
     [member, null], [member, { role: "admin", archived: true }], [member, { role: "member" }],
-    [confirmation, null], [confirmation, { teamId, adultConfirmed: false }],
-    [confirmation, { teamId, adultConfirmed: "true" }],
-    [confirmation, { teamId: "another-team", adultConfirmed: true }],
   ]) {
     const { docs, access, request } = fixture();
     assert.deepEqual(await access(request), { allowed: true });
@@ -143,16 +146,46 @@ test("checks membership, current selection and confirmation again after access w
   }
 });
 
-test("a member of the debug team cannot use the feature for a different team", async () => {
-  const { access, request, reads } = fixture();
-  request.data.teamId = "another-team";
-  assert.deepEqual(await access(request), { allowed: false });
-  assert.deepEqual(reads, [config, invite]);
+test("a debug team member may upload in a different team as soon as they are its coach", async () => {
+  const { docs, access, request, writes, reads } = fixture();
+  request.data.teamId = otherTeamId;
+  docs.delete(confirmation);
+  docs.set(member, { role: "member" });
+  docs.set(otherTeam, {});
+  docs.set(user, { activeTeamId: otherTeamId });
+  for (const role of ["member", "owner", "admin", "guardian", "staff", "captain", "member"]) {
+    reads.length = 0;
+    docs.set(otherMember, { role });
+    assert.deepEqual(await access(request), { allowed: ["owner", "admin"].includes(role) }, role);
+    assert.deepEqual(reads, [config, invite, member, otherTeam, user, otherMember, team]);
+  }
+  assert.deepEqual(writes, []);
+});
+
+test("cross-team access requires live membership in both teams and the current team selection", async () => {
+  for (const [path, replacement] of [
+    [member, null], [member, { role: "member", archived: true }], [member, { role: "alumni" }],
+    [team, null], [team, { membershipBatchPending: true }],
+    [otherMember, null], [otherMember, { role: "owner", archived: true }],
+    [otherTeam, null], [otherTeam, { membershipBatchPending: true }],
+    [user, { activeTeamId: teamId }],
+  ]) {
+    const { docs, access, request } = fixture();
+    request.data.teamId = otherTeamId;
+    docs.set(otherTeam, {});
+    docs.set(otherMember, { role: "owner" });
+    docs.set(user, { activeTeamId: otherTeamId, teamIds: [teamId, otherTeamId] });
+    assert.deepEqual(await access(request), { allowed: true });
+    if (replacement === null) docs.delete(path);
+    else docs.set(path, replacement);
+    assert.deepEqual(await access(request), { allowed: false }, path);
+  }
 });
 
 test("client claims, a writable user profile, and the advertising age flag cannot confer permission", async () => {
   const { docs, access, request } = fixture();
   docs.delete(confirmation);
+  docs.set(member, { role: "member" });
   docs.set(user, { activeTeamId: teamId, adultConfirmed: true, role: "owner" });
   docs.set(`${user}/adAge/profile`, { adultConfirmed: true });
   Object.assign(request.data, { adultConfirmed: true, role: "owner", allowed: true });

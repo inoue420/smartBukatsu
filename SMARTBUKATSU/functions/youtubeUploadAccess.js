@@ -1,9 +1,10 @@
-const UPLOAD_ROLES = new Set(["owner", "admin", "guardian"]);
+const { readSharpRiseTeamId, readSharpRiseMember } = require("./sharpRiseMembership");
+
+const COACH_ROLES = new Set(["owner", "admin"]);
 const CONFIG_PATH = "appConfig/youtubeUpload";
-const INVITE_PATH = "invites/AWUH95";
 
 function isUploadMember(member) {
-  return UPLOAD_ROLES.has(member?.role) && member.archived !== true;
+  return (COACH_ROLES.has(member?.role) || member?.role === "guardian") && member.archived !== true;
 }
 
 function confirmationRef(firestore, teamId, uid) {
@@ -15,23 +16,21 @@ function confirmed(snapshot, teamId) {
   return data?.teamId === teamId && data.adultConfirmed === true;
 }
 
-function enabledTeam(teamId, config, pilotTeamId) {
-  return teamId === config.data()?.teamId && teamId === pilotTeamId;
-}
-
 // Read the current roster inside the transaction so a retried or out-of-order
 // membership event cannot restore a registration after a demotion or deletion.
 async function syncYoutubeUploadMember(firestore, memberRef) {
   const teamRef = memberRef.parent.parent;
   return firestore.runTransaction(async (tx) => {
-    const [config, invite] = await tx.getAll(firestore.doc(CONFIG_PATH), firestore.doc(INVITE_PATH));
-    const pilotTeamId = invite.data()?.teamId;
-    if (!enabledTeam(teamRef.id, config, pilotTeamId)) return;
-    const refs = [confirmationRef(firestore, teamRef.id, memberRef.id)];
-    // The deployed pilot access function still reads this original location.
-    if (teamRef.id === pilotTeamId) {
-      refs.push(firestore.doc(`${CONFIG_PATH}/adultConfirmations/${memberRef.id}`));
-    }
+    const [config, debugTeamId] = await Promise.all([
+      tx.get(firestore.doc(CONFIG_PATH)),
+      readSharpRiseTeamId(firestore, tx),
+    ]);
+    if (teamRef.id !== debugTeamId || teamRef.id !== config.data()?.teamId) return;
+    // Keep both pilot registrations current for rollback to either previous access check.
+    const refs = [
+      confirmationRef(firestore, teamRef.id, memberRef.id),
+      firestore.doc(`${CONFIG_PATH}/adultConfirmations/${memberRef.id}`),
+    ];
     const [team, member, ...registrations] = await tx.getAll(teamRef, memberRef, ...refs);
     const eligible = team.exists && isUploadMember(member.data());
     for (const [index, existing] of registrations.entries()) {
@@ -59,25 +58,35 @@ function createYoutubeUploadAccess({ firestore, HttpsError }) {
     }
 
     const allowed = await firestore.runTransaction(async (tx) => {
-      const [config, invite] = await tx.getAll(firestore.doc(CONFIG_PATH), firestore.doc(INVITE_PATH));
-      const pilotTeamId = invite.data()?.teamId;
-      if (!enabledTeam(teamId, config, pilotTeamId)) return false;
+      const [config, debugTeamId] = await Promise.all([
+        tx.get(firestore.doc(CONFIG_PATH)),
+        readSharpRiseTeamId(firestore, tx),
+      ]);
+      if (!debugTeamId || debugTeamId !== config.data()?.teamId) return false;
 
-      // Check the live roster as well as the server-managed registration.
-      const [team, user, member, confirmation] = await tx.getAll(
-        firestore.doc(`teams/${teamId}`),
-        firestore.doc(`users/${uid}`),
-        firestore.doc(`teams/${teamId}/members/${uid}`),
-        confirmationRef(firestore, teamId, uid),
-      );
-      const membership = member.data();
+      const inDebugTeam = teamId === debugTeamId;
+      const [debugMember, [team, user, targetMember, debugTeam]] = await Promise.all([
+        readSharpRiseMember(firestore, tx, debugTeamId, uid),
+        tx.getAll(
+          firestore.doc(`teams/${teamId}`),
+          firestore.doc(`users/${uid}`),
+          ...(inDebugTeam ? [] : [
+            firestore.doc(`teams/${teamId}/members/${uid}`),
+            firestore.doc(`teams/${debugTeamId}`),
+          ]),
+        ),
+      ]);
+      const debugMembership = debugMember.data();
+      if (!debugMember.exists || debugMembership?.archived === true || debugMembership?.role === "alumni") return false;
       if (!team.exists || team.data().membershipBatchPending === true
-          || user.data()?.activeTeamId !== teamId || !isUploadMember(membership)) return false;
-      if (confirmation.exists) return confirmed(confirmation, teamId);
-      // Only the original pilot used UID-only registrations. Check their embedded team ID.
-      if (teamId !== pilotTeamId) return false;
-      const legacy = await tx.get(firestore.doc(`${CONFIG_PATH}/adultConfirmations/${uid}`));
-      return confirmed(legacy, teamId);
+          || user.data()?.activeTeamId !== teamId) return false;
+
+      // The live role grants both team upload access and the adult classification.
+      if (inDebugTeam) return isUploadMember(debugMembership);
+      // Firestore subcollections can outlive the parent team document.
+      if (!debugTeam.exists || debugTeam.data().membershipBatchPending === true) return false;
+      const membership = targetMember.data();
+      return COACH_ROLES.has(membership?.role) && membership.archived !== true;
     });
     return { allowed };
   };
