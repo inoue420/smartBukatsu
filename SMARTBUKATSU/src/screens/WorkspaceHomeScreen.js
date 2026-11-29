@@ -2497,19 +2497,17 @@ const WorkspaceHomeScreen = ({
           style={styles.modalOverlay}
           behavior={Platform.OS === "ios" ? "padding" : "height"}
         >
-          <View style={styles.modalContent}>
+          <View style={[styles.modalContent, styles.ownContentEditor]}>
             <Text style={styles.modalTitle}>
               {editingOwnContent?.replyId ? "返信を編集" : "投稿を編集"}
             </Text>
             <TextInput
-              style={[
-                styles.modalInput,
-                { minHeight: 140, textAlignVertical: "top" },
-              ]}
+              style={[styles.modalInput, styles.ownContentEditorInput]}
               value={editingOwnContentText}
               onChangeText={setEditingOwnContentText}
               placeholder="内容を入力してください"
               multiline
+              scrollEnabled
               maxLength={5000}
               editable={!isSavingOwnContent}
               autoFocus
@@ -3592,6 +3590,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#ddd",
   },
+  ownContentEditor: { height: 360, maxHeight: "95%" },
+  ownContentEditorInput: { flex: 1, marginBottom: 0, textAlignVertical: "top" },
   modalButtons: { flexDirection: "row", justifyContent: "flex-end" },
   modalCancelBtn: {
     paddingVertical: 10,
