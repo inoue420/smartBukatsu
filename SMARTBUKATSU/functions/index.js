@@ -259,7 +259,7 @@ const PERSONAL_INFORMATION_PATTERNS = [
 const googleMapsServerApiKey = defineSecret("GOOGLE_MAPS_SERVER_API_KEY");
 const appleRevocationSettings = defineSecret("APPLE_SIGN_IN_REVOCATION");
 const androidAppleSettings = defineSecret("APPLE_SIGN_IN_ANDROID");
-const { revokeAppleAuthorization } = require("./appleAuthorization");
+const { revokeAppleAuthorization, selectIosAppleRevocationSettings } = require("./appleAuthorization");
 const { createAndroidAppleSignIn, parseAndroidAppleSettings } = require("./androidAppleSignIn");
 const getAndroidAppleSettings = () => parseAndroidAppleSettings(androidAppleSettings.value());
 const androidAppleSignIn = createAndroidAppleSignIn({ firestore, HttpsError, settings: getAndroidAppleSettings });
@@ -1612,6 +1612,31 @@ exports.applySupportCaseRetention = onDocumentUpdated(
   },
 );
 
+async function requireTeamRegistration(transaction, token, uid, profile) {
+  const firebase = token?.firebase;
+  const socialProviders = ["google.com", "apple.com"];
+  if (!socialProviders.some(provider =>
+    firebase?.sign_in_provider === provider || Object.hasOwn(firebase?.identities || {}, provider))) {
+    return;
+  }
+  const consent = profile?.legalConsent;
+  const nonBlank = value => typeof value === "string" && value.trim().length > 0;
+  if (nonBlank(profile?.name) && consent?.minimumAgeConfirmed === true &&
+      consent.minorConsentRequirementAcknowledged === true &&
+      nonBlank(consent.termsVersion) && nonBlank(consent.privacyPolicyVersion)) {
+    return;
+  }
+
+  // As in the Rules, profile fields only identify a membership to verify.
+  const firstTeam = Array.isArray(profile?.teamIds) ? profile.teamIds[0] : null;
+  for (const teamId of new Set([profile?.activeTeamId, firstTeam])) {
+    if (typeof teamId !== "string" || !teamId || teamId.includes("/")) continue;
+    const memberRef = firestore.collection("teams").doc(teamId).collection("members").doc(uid);
+    if ((await transaction.get(memberRef)).exists) return;
+  }
+  throw new HttpsError("failed-precondition", "先に初回登録を完了してください。");
+}
+
 exports.joinTeamWithInvite = onCall(
   {
     region: "asia-northeast1",
@@ -1667,6 +1692,8 @@ exports.joinTeamWithInvite = onCall(
       if (!teamSnap.exists) {
         throw new HttpsError("not-found", "招待先のチームが見つかりません。");
       }
+
+      if (!memberSnap.exists) await requireTeamRegistration(transaction, request.auth.token, uid, userSnap.data());
 
       const teamIds = userSnap.exists ? normalizeTeamIds(userSnap.data()) : [];
       const isRemembered = teamIds.includes(teamId);
@@ -1864,10 +1891,12 @@ exports.deleteUserAccount = onCall(
         throw new HttpsError("failed-precondition", "Apple で本人確認してください。", { reason: "apple-reauth-required" });
       }
       try {
-        const settings = JSON.parse(appleRevocationSettings.value());
+        let settings = JSON.parse(appleRevocationSettings.value());
         if (platform === "android") {
           const { clientId, redirectUri } = getAndroidAppleSettings();
-          Object.assign(settings, { clientId, redirectUri });
+          settings = { ...settings, clientId, redirectUri };
+        } else {
+          settings = selectIosAppleRevocationSettings(settings, request.data?.appleIosClientId);
         }
         await revokeAppleAuthorization({ code, providerUid: apple.uid, settings });
       } catch {

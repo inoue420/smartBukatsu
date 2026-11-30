@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { load } = require("../../scripts/calendarWeekStartTestHarness.cjs");
 
 function setup(os, { linked = [], enabled = true, native = true, androidApple = false, capture = false,
-  captureFlag = capture, captureEmulator = true, mockChoice = 1 } = {}) {
+  captureFlag = capture, captureEmulator = true, mockChoice = 1, applicationId = "com.sharprise.smartbukatsu.dev" } = {}) {
   const events = [];
   const current = { uid: "account", email: "user@synthetic.invalid", providerData: linked.map(providerId => ({ providerId })),
     async getIdToken(force) { events.push(["token", force]); } };
@@ -15,6 +15,7 @@ function setup(os, { linked = [], enabled = true, native = true, androidApple = 
   const service = load("src/services/socialAuth.js", {
     "expo-constants": { expoConfig: { extra: { captureSocialAuth: captureFlag, socialAuth: { enabled, googleWebClientId: "web", googleIosClientId: "ios",
       androidAppleReturnUri: androidApple ? "smartbukatsu-dev://apple-auth" : undefined } } } },
+    "expo-application": { applicationId },
     "expo-modules-core": { requireOptionalNativeModule: () => native },
     "react-native": { Platform: { OS: os }, TurboModuleRegistry: { get: () => native },
       Alert: { alert: (_title, _message, actions) => actions[mockChoice].onPress() } },
@@ -113,6 +114,16 @@ test("cancellation, a different reauthenticated UID or account switch cannot lin
   await assert.rejects(a.reauthenticateAccount(a.current, a.GOOGLE), { code: "auth/user-mismatch" });
   assert.equal(a.events.some(event => event[0] === "link" || event[0] === "signIn"), false);
   assert.equal(a.availableSocialMethods().includes(a.APPLE), false);
+});
+
+test("iOS Apple reauthentication reports the native app identifier for account deletion", async () => {
+  for (const applicationId of ["com.sharprise.smartbukatsu.dev", "com.sharprise.smartbukatsu"]) {
+    const a = setup("ios", { linked: ["apple.com"], applicationId });
+    const proof = await a.reauthenticateAccount(a.current, a.APPLE);
+    assert.equal(proof.applePlatform, "ios");
+    assert.equal(proof.appleIosClientId, applicationId);
+    assert.equal(proof.appleAuthorizationCode, "synthetic-authorization");
+  }
 });
 
 test("Android Apple uses the existing Firebase provider for sign-in, linking and reauthentication", async () => {

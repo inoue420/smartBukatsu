@@ -149,7 +149,8 @@ test("the actual account deletion handler revokes membership before cleaning rea
   let memberExists = true;
   class HttpsError extends Error { constructor(code, message, details) { super(message); this.code = code; this.details = details; } }
   const remove = async (name) => { events.push(name); return 0; };
-  let apple = false, revokeFails = false;
+  let apple = false, revokeFails = false, expectedClientId = "synthetic-services-id";
+  const production = "com.sharprise.smartbukatsu", development = "com.sharprise.smartbukatsu.dev";
   const fn = vm.runInNewContext(`(${source.slice(handler.start, handler.end)})`, {
     HttpsError, assertRecentAuthentication() {}, assertAccountDeletionEligible() {},
     getAccountDeletionContext: async () => ({ teamEntries: [entry], userRef: "user" }),
@@ -162,12 +163,13 @@ test("the actual account deletion handler revokes membership before cleaning rea
     } },
     membership: { anonymizeTeam: () => remove("membershipArchive") },
     operatorGuidance: { anonymizeAccount: () => remove("operatorGuidance") },
-    appleRevocationSettings: { value: () => "{}" },
+    appleRevocationSettings: { value: () => JSON.stringify({ clientId: production, iosClients: { [development]: { keyId: "dev-key" } } }) },
+    selectIosAppleRevocationSettings: require("../../functions/appleAuthorization").selectIosAppleRevocationSettings,
     getAndroidAppleSettings: () => ({ clientId: "synthetic-services-id", redirectUri: "https://auth.example.invalid/apple-return" }),
     revokeAppleAuthorization: async ({ code, providerUid, settings }) => {
       assert.equal(code, "synthetic-code"); assert.equal(providerUid, "synthetic-apple-sub");
-      assert.equal(settings.clientId, "synthetic-services-id");
-      assert.equal(settings.redirectUri, "https://auth.example.invalid/apple-return");
+      assert.equal(settings.clientId, expectedClientId);
+      assert.equal(settings.redirectUri, expectedClientId === "synthetic-services-id" ? "https://auth.example.invalid/apple-return" : undefined);
       events.push("appleRevoke"); if (revokeFails) throw new Error("Apple is offline");
     },
     firestore: { bulkWriter: () => ({ delete() { events.push("membershipQueued"); }, async close() { memberExists = false; events.push("membershipRevoked"); } }),
@@ -196,6 +198,16 @@ test("the actual account deletion handler revokes membership before cleaning rea
   revokeFails = false;
   assert.equal((await fn({ auth, data })).deleted, true);
   assert.equal(events[0], "appleRevoke");
+  const ios = { ...data, applePlatform: "ios" };
+  events.length = 0;
+  await assert.rejects(fn({ auth, data: { ...ios, appleIosClientId: "com.example.unknown" } }), error => error.details?.reason === "apple-revoke-failed");
+  assert.deepEqual(events, []);
+  for (const [appleIosClientId, clientId] of [[development, development], [production, production], [undefined, production]]) {
+    events.length = 0;
+    expectedClientId = clientId;
+    assert.equal((await fn({ auth, data: { ...ios, appleIosClientId } })).deleted, true);
+    assert.equal(events[0], "appleRevoke");
+  }
 });
 test("service reads an own receipt and a single server-checked detail document, with no list query", async () => {
   const reads = [], sends = [];

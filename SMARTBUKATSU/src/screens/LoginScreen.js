@@ -52,8 +52,6 @@ const LoginScreen = () => {
   useEffect(() => {
     if (!pendingInvitation) return;
     setInviteCode(pendingInvitation.code);
-    setRole(null);
-    setIsLogin(false);
   }, [pendingInvitation?.id]);
 
   // ★ 追加：パスワードリセット用の状態
@@ -62,6 +60,7 @@ const LoginScreen = () => {
 
   const handleAuth = async () => {
     if (authBusy.current || (!isLogin && role === null)) return;
+    const submittedInviteCode = inviteCode.trim();
     // 1. バリデーション（入力チェック）
     if (!email || !password) {
       return Alert.alert(
@@ -87,7 +86,7 @@ const LoginScreen = () => {
       ) {
         return Alert.alert("エラー", "競技名を入力してください。");
       }
-      if (role === "member" && !inviteCode.trim()) {
+      if (role === "member" && !submittedInviteCode) {
         return Alert.alert("エラー", "招待コードを入力してください。");
       }
       if (!eligibilityConfirmed) {
@@ -124,14 +123,15 @@ const LoginScreen = () => {
               name: sportName,
               customName: customSportName.trim(),
             },
-            inviteCode: inviteCode.trim(),
+            inviteCode: submittedInviteCode,
             legalConsent: {
               minimumAgeConfirmed: true,
               minorConsentRequirementAcknowledged: true,
               termsAccepted: true,
               privacyPolicyAcknowledged: true,
             },
-            invitationId: role === "member" ? pendingInvitation?.id : "",
+            invitationId: role === "member" && pendingInvitation?.code === submittedInviteCode
+              ? pendingInvitation.id : "",
           },
         );
 
@@ -232,9 +232,11 @@ const LoginScreen = () => {
             {pendingInvitation && (
               <View style={{ marginBottom: 18 }}>
                 <Text style={styles.label}>招待コードを受け取りました：{pendingInvitation.code}</Text>
-                <Text>メールで新規登録する方は「メールアドレスで続ける」を開き、「部員として参加」を選んでください。登録済みの方はログイン後にチームへ参加できます。</Text>
+                <Text>画面に表示されているGoogle・Apple・メールのどの方法でも、この招待で参加できます。メールで新規登録する方は「メールアドレスで続ける」を開き、「部員として参加」を選んでください。</Text>
                 {storageError && <Text>端末へ保存できませんでした。アプリを閉じた場合は、招待リンクをもう一度押してください。</Text>}
-                <TouchableOpacity onPress={() => { clearInvitation(pendingInvitation.id); setInviteCode(""); }}>
+                <TouchableOpacity disabled={isLoading} onPress={() => {
+                  if (clearInvitation(pendingInvitation.id)) setInviteCode("");
+                }}>
                   <Text style={[styles.label, { marginTop: 10 }]}>この招待を取り消す</Text>
                 </TouchableOpacity>
               </View>

@@ -7,6 +7,44 @@ service cloud.firestore {
     function emailVerified() { return signedIn() && request.auth.token.get('email_verified', false) == true; }
     function uid() { return request.auth.uid; }
 
+    function hasSocialIdentity() {
+      let firebase = request.auth.token.get('firebase', {});
+      return firebase.get('sign_in_provider', '') in ['google.com', 'apple.com']
+        || firebase.get('identities', {}).keys().hasAny(['google.com', 'apple.com']);
+    }
+
+    function nonBlankRegistrationText(value) {
+      return value is string && value.matches('(?s).*[^\\s\\p{Z}\\x{FEFF}\\x{000B}].*');
+    }
+
+    function hasRegistrationConsent(profile) {
+      let consent = profile.get('legalConsent', {});
+      return nonBlankRegistrationText(profile.get('name', ''))
+        && consent is map
+        && consent.get('minimumAgeConfirmed', false) == true
+        && consent.get('minorConsentRequirementAcknowledged', false) == true
+        && nonBlankRegistrationText(consent.get('termsVersion', ''))
+        && nonBlankRegistrationText(consent.get('privacyPolicyVersion', ''));
+    }
+
+    function hasPriorMembership(teamId) {
+      return teamId is string && teamId.matches('[^/]+')
+        && exists(/databases/$(database)/documents/teams/$(teamId)/members/$(uid()));
+    }
+
+    function hasRegisteredProfileOrMembership(profile) {
+      let teamIds = profile.get('teamIds', []);
+      return hasRegistrationConsent(profile)
+        || hasPriorMembership(profile.get('activeTeamId', ''))
+        || (teamIds is list && teamIds.size() > 0 && hasPriorMembership(teamIds[0]));
+    }
+
+    function teamRegistrationComplete() {
+      let profilePath = /databases/$(database)/documents/users/$(uid());
+      return !hasSocialIdentity()
+        || (exists(profilePath) && hasRegisteredProfileOrMembership(get(profilePath).data));
+    }
+
     function isMember(teamId) {
       return signedIn() && (
         exists(/databases/$(database)/documents/teams/$(teamId)/members/$(uid())) ||
@@ -122,7 +160,8 @@ service cloud.firestore {
     match /invites/{code} {
       allow get: if signedIn();
       allow list: if false;
-      allow create: if emailVerified() && request.resource.data.createdBy == uid();
+      allow create: if emailVerified() && request.resource.data.createdBy == uid()
+        && teamRegistrationComplete();
       allow update, delete: if signedIn() && isManager(resource.data.teamId);
     }
 
@@ -139,6 +178,7 @@ service cloud.firestore {
       allow list: if false;
 
       allow create: if emailVerified() && request.resource.data.createdBy == uid()
+        && teamRegistrationComplete()
         && (!request.resource.data.keys().hasAny(['originalCreatorUid']) || request.resource.data.originalCreatorUid == uid())
         && request.resource.data.get('calendarWeekStartsOnMonday', false) is bool
         && request.resource.data.get('dailyReportCommentsEnabled', false) is bool
@@ -167,6 +207,7 @@ service cloud.firestore {
         allow get, list: if isMember(teamId);
 
         allow create: if emailVerified() && memberId == uid()
+          && teamRegistrationComplete()
           && getAfter(/databases/$(database)/documents/teams/$(teamId)).data.get('membershipBatchPending', false) == false
           && !request.resource.data.keys().hasAny(['archived', 'graduationFiscalYear', 'membershipOperationId'])
           && !request.resource.data.keys().hasAny(['childUids', 'childMemberships', 'manualChildren']) && (

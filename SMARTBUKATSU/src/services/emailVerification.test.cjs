@@ -76,12 +76,13 @@ test("corrupt saved inputs cannot trigger a creation with a fresh ID on each ret
   }
 });
 
-async function authHarness(storage = storageEnvironment(), existing = null, profile = null) {
+async function authHarness(storage = storageEnvironment(), existing = null, profile = null, { fromCache = false } = {}) {
   const h = renderHarness(), calls = [], auth = { currentUser: null }; let callback, authEvent;
   const current = { uid: "synthetic", emailVerified: false, email: "synthetic@example.invalid",
     getIdToken: async force => { calls.push(["token", force]); if (env.tokenFailure) throw new Error("token offline"); } };
   const env = { h, calls, auth, storage, current, verifiedOnReload: false };
   const profiles = new Map(profile ? [[existing?.uid || current.uid, profile]] : []);
+  const profileSnapshot = uid => ({ exists: () => profiles.has(uid), data: () => profiles.get(uid) });
   env.addProfile = (uid, data) => profiles.set(uid, data);
   const executeRegistration = async (...args) => { calls.push(["profile", ...args]);
     if (env.profileFailure) throw new Error("profile offline");
@@ -90,6 +91,7 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
     if (env.beforeSave) await env.beforeSave(); if (env.teamFailure) throw new Error("team offline");
     return { teamId: kind === "create" ? args[4].teamId : "joined-team" }; };
   const { AuthProvider } = load("src/AuthContext.js", { react: h.react,
+    "./hooks/useTeamInvitation": { completeTeamInvitation: (...args) => calls.push(["completedInvitation", ...args]) },
     "@react-native-async-storage/async-storage": { __esModule: true, default: storage },
     "./utils/pendingRegistration": { createPendingRegistrationStore },
     "./utils/registrationProfile": registrationProfile,
@@ -99,7 +101,12 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
       reload: async user => { calls.push(["reload"]); if (env.reloadWait) await env.reloadWait; user.emailVerified = env.verifiedOnReload; },
       sendEmailVerification: async () => { calls.push(["mail"]); if (env.mailFailure) throw new Error("mail offline"); },
       signOut: async () => { auth.currentUser = null; await callback(null); } },
-    "firebase/firestore": { doc: (_db, _name, uid) => uid, getDoc: async uid => ({ exists: () => profiles.has(uid), data: () => profiles.get(uid) }),
+    "firebase/firestore": { doc: (_db, _name, uid) => uid, getDoc: async uid => ({ ...profileSnapshot(uid), metadata: { fromCache } }),
+      getDocFromServer: async uid => {
+        calls.push(["serverProfile", uid]);
+        if (env.profileReadFailure) throw new Error("profile unavailable");
+        return profileSnapshot(uid);
+      },
       setDoc: async (uid, data) => { calls.push(["fallback", uid]); profiles.set(uid, data); }, serverTimestamp: () => "now" },
     "./services/notificationService": { unregisterPushTokenForCurrentDevice: idle, setPushRegistrationSession: idle },
     "./services/adAgeProfileService": { subscribeAdAgeProfile(uid, next) {
@@ -238,6 +245,66 @@ test("storage recovery restores a saved registration before allowing another tea
   a.h.unmount();
 });
 
+test("mail confirmation completes only the invitation in the recovered draft after a successful join", async () => {
+  const storage = storageEnvironment();
+  const user = { uid: "synthetic", emailVerified: false, getIdToken: async () => {} };
+  await createPendingRegistrationStore(storage).save(user.uid, { ...input("member"), profileSaved: true });
+  const read = storage.getItem;
+  storage.getItem = async () => { throw new Error("storage unavailable"); };
+  const a = await authHarness(storage, user, { name: "Synthetic", emailVerificationRequired: true });
+  assert.equal(a.value().pendingRegistration, null);
+  storage.getItem = read;
+  a.verifiedOnReload = true;
+  a.teamFailure = true;
+  await assert.rejects(a.value().refreshEmailVerification(), /team offline/);
+  assert.equal(a.calls.some(([type]) => type === "completedInvitation"), false);
+
+  a.teamFailure = false;
+  assert.equal(await a.value().refreshEmailVerification(), true);
+  assert.deepEqual(a.calls.filter(([type]) => type === "completedInvitation"),
+    [["completedInvitation", "invite-1", "Ab12Cd"]]);
+  assert.equal(a.value().pendingRegistration, null);
+  a.h.unmount();
+});
+
+test("storage recovery keeps blocking both team operations until the server checks the profile", async () => {
+  const storage = storageEnvironment();
+  const read = storage.getItem;
+  storage.getItem = async () => { throw new Error("storage unavailable"); };
+  const user = { uid: "social", emailVerified: true, providerData: [{ providerId: "google.com" }] };
+  const a = await authHarness(storage, user, { name: "Synthetic", emailVerificationRequired: true });
+  storage.getItem = read;
+  a.profileReadFailure = true;
+
+  await assert.rejects(a.value().joinAndSelectTeam("Ab12Cd", "Synthetic"), /profile unavailable/);
+  await assert.rejects(a.value().createAndSelectTeam("Synthetic team", "Synthetic", input("admin").sport), /profile unavailable/);
+  assert.equal(a.calls.filter(([type]) => type === "serverProfile").length, 2);
+  assert.equal(a.calls.filter(([type]) => type === "join" || type === "create").length, 0);
+
+  a.profileReadFailure = false;
+  await assert.rejects(a.value().joinAndSelectTeam("Ab12Cd", "Synthetic"), /初回登録/);
+  assert.equal(a.value().registrationProfile.status, "required");
+  await a.value().completeRegistrationProfile("Synthetic", consent);
+  await a.value().joinAndSelectTeam("Ab12Cd", "Synthetic");
+  assert.equal(a.calls.filter(([type]) => type === "join").length, 1);
+  a.h.unmount();
+});
+
+test("a cached profile alone cannot finish registration recovery", async () => {
+  const user = { uid: "legacy", emailVerified: true };
+  const profile = { name: "Synthetic", activeTeamId: "existing", teamIds: ["existing"] };
+  const a = await authHarness(storageEnvironment(), user, profile, { fromCache: true });
+  emitProfile(a, profile);
+  await a.value().selectTeam("existing");
+  a.profileReadFailure = true;
+  await assert.rejects(a.value().joinAndSelectTeam("Ab12Cd", "Synthetic"), /profile unavailable/);
+  assert.equal(a.calls.filter(([type]) => type === "join").length, 0);
+  a.profileReadFailure = false;
+  await a.value().joinAndSelectTeam("Ab12Cd", "Synthetic");
+  assert.equal(a.calls.filter(([type]) => type === "join").length, 1);
+  a.h.unmount();
+});
+
 test("storage failure never bypasses verification or releases a user without a team into registration", async () => {
   for (const [verified, required, hasTeam, pending] of [[false, false, true, false], [false, true, true, true], [true, false, false, true]]) {
     const storage = storageEnvironment(); storage.getItem = async () => { throw new Error("Synthetic storage read failure"); };
@@ -309,24 +376,23 @@ test("failed local cleanup keeps the completed registration retryable with its o
   assert.equal(a.value().emailVerificationPending, false); a.h.unmount();
 });
 
-for (const os of ["android", "ios"]) test(`${os}: confirmation clears only the completed registration invitation; failed attempts keep it`, async () => {
-  const h = renderHarness(), cleared = [], alerts = []; let fails = true, verified = false;
+for (const os of ["android", "ios"]) test(`${os}: confirmation screen reports a join failure and offers a retry`, async () => {
+  const h = renderHarness(), alerts = []; let fails = true, verified = false, refreshes = 0;
   const native = Object.fromEntries(["ActivityIndicator", "Text", "View", "TouchableOpacity"].map(name => [name, name]));
   native.StyleSheet = { create: value => value }; native.Alert = { alert: (...args) => alerts.push(args) };
   const Screen = load("src/screens/EmailVerificationScreen.js", { react: h.react, "react-native": native,
     "../components/AccountDeletionAction": { __esModule: true, default: "AccountDeletionAction" },
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
-    "../hooks/useTeamInvitation": { useTeamInvitation: () => ({ clearInvitation: id => cleared.push(id) }) },
     "../AuthContext": { useAuth: () => ({ user: { email: "synthetic@example.invalid" }, isEmailVerified: verified,
       pendingRegistration: { ...input("member"), invitationId: "original-invitation" },
-      refreshEmailVerification: async () => { if (fails) throw new Error("Synthetic invalid invitation"); return true; },
+      refreshEmailVerification: async () => { refreshes++; if (fails) throw new Error("Synthetic invalid invitation"); return true; },
       restartTeamRegistration: async () => {}, resendVerificationEmail: idle, signOut: idle }) },
   }).default;
   h.mount(() => Screen());
   const button = label => h.find(n => n.type === "TouchableOpacity" && h.text(n) === label);
-  await button("確認状態を再取得").props.onPress(); h.render(); assert.equal(cleared.length, 0); assert.match(alerts.at(-1)[1], /invalid invitation/);
+  await button("確認状態を再取得").props.onPress(); h.render(); assert.match(alerts.at(-1)[1], /invalid invitation/);
   verified = true; h.update(); assert.ok(button("チーム情報を入力し直す"));
-  fails = false; await button("登録を完了").props.onPress(); h.render(); assert.deepEqual(cleared, ["original-invitation"]); h.unmount();
+  fails = false; await button("登録を完了").props.onPress(); h.render(); assert.equal(refreshes, 2); h.unmount();
 });
 
 function teamEnvironment() {
@@ -357,6 +423,22 @@ test("service guards reject unverified users before any Firestore read/write or 
   await assert.rejects(a.service.createTeam("synthetic", "Synthetic", "User", input("admin").sport), e => e.code === "auth/email-not-verified");
   await assert.rejects(a.service.joinTeamWithInvite("synthetic", "Ab12Cd"), e => e.code === "auth/email-not-verified");
   assert.equal(a.stats.reads, 0); assert.equal(a.stats.calls, 0); assert.equal(a.data.size, 0);
+});
+
+test("account deletion forwards the native client ID for iOS Apple reauthentication", async () => {
+  const user = { uid: "synthetic", getIdToken: async force => assert.equal(force, true) };
+  const calls = [];
+  const service = loadTeamService("demo", {}, { currentUser: user }, (_functions, name) => async data => {
+    calls.push({ name, data });
+    return { data: { deleted: true } };
+  });
+  const proof = { appleAuthorizationCode: "synthetic-code", applePlatform: "ios", appleIosClientId: "com.sharprise.smartbukatsu.dev" };
+  await service.deleteCurrentUserAccount(user, proof);
+  await service.deleteCurrentUserAccount(user, { ...proof, applePlatform: "android" });
+  assert.deepEqual(calls, [
+    { name: "deleteUserAccount", data: { expectedUid: user.uid, ...proof } },
+    { name: "deleteUserAccount", data: { expectedUid: user.uid, appleAuthorizationCode: "synthetic-code", applePlatform: "android" } },
+  ]);
 });
 
 test("a failed atomic team save creates nothing; retry after a lost response returns the same team without rewriting", async () => {

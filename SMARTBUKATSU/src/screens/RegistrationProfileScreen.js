@@ -2,11 +2,13 @@ import React, { useRef, useState } from "react";
 import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "../AuthContext";
+import { useTeamInvitation } from "../hooks/useTeamInvitation";
 import RegistrationConsentFields from "../components/RegistrationConsentFields";
 import AccountDeletionAction from "../components/AccountDeletionAction";
 
 export default function RegistrationProfileScreen() {
   const { user, suggestedName, registrationProfile, completeRegistrationProfile, retryRegistrationProfile, signOut } = useAuth();
+  const { pendingInvitation } = useTeamInvitation();
   const existingName = registrationProfile?.name?.trim();
   const [editedName, setName] = useState(null);
   const name = existingName || (editedName ?? (suggestedName || user?.displayName || ""));
@@ -38,6 +40,9 @@ export default function RegistrationProfileScreen() {
       <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView contentContainerStyle={styles.card} keyboardShouldPersistTaps="handled">
           <Text style={styles.title}>初回登録</Text>
+          {pendingInvitation && (
+            <Text style={styles.invitationNotice}>招待コード {pendingInvitation.code} は、登録後のチーム参加画面に引き継がれます。</Text>
+          )}
           {failed ? <Text>登録状況を取得できませんでした。通信状態を確認してください。</Text> : (
             <>
               <Text style={styles.label}>お名前(表示名)</Text>
@@ -62,6 +67,7 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#f7fbf8" },
   card: { flexGrow: 1, justifyContent: "center", padding: 24 },
   title: { fontSize: 22, fontWeight: "bold", marginBottom: 18 },
+  invitationNotice: { color: "#217842", marginBottom: 14 },
   label: { marginBottom: 8, fontWeight: "bold" },
   input: { backgroundColor: "#fff", borderColor: "#d6eadc", borderWidth: 1, borderRadius: 10, padding: 12, marginBottom: 14 },
   primary: { marginTop: 14, backgroundColor: "#217842", borderRadius: 10, padding: 14, alignItems: "center" },

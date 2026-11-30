@@ -1,7 +1,20 @@
 const { createHash, createPrivateKey, createPublicKey, sign, verify } = require("node:crypto");
 
 const APPLE = "https://appleid.apple.com";
+const IOS_APPLE_CLIENT_IDS = ["com.sharprise.smartbukatsu", "com.sharprise.smartbukatsu.dev"];
 const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+
+function selectIosAppleRevocationSettings(settings, clientId) {
+  // Older app builds did not send a bundle identifier.
+  if (clientId === undefined) return settings;
+  if (!IOS_APPLE_CLIENT_IDS.includes(clientId)) throw new Error("apple-configuration-invalid");
+  const override = settings.iosClients?.[clientId];
+  if (override && typeof override === "object" && !Array.isArray(override)) {
+    return { ...settings, ...override, clientId };
+  }
+  if (override === undefined && settings.clientId === clientId) return settings;
+  throw new Error("apple-configuration-invalid");
+}
 
 function appleClientSecret({ teamId, clientId, keyId, privateKey }, now) {
   if (![teamId, clientId, keyId, privateKey].every(value => typeof value === "string" && value)) {
@@ -66,4 +79,4 @@ async function revokeAppleAuthorization({ code, providerUid, settings }, fetch =
   await appleRequest(fetch, "revoke", { ...client, token: tokens.refresh_token, token_type_hint: "refresh_token" });
 }
 
-module.exports = { verifyAppleIdentity, revokeAppleAuthorization };
+module.exports = { verifyAppleIdentity, revokeAppleAuthorization, selectIosAppleRevocationSettings };

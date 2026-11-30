@@ -13,9 +13,10 @@ test("email verification: real Rules, atomic team creation and existing particip
       { name: "firestore.rules", content: fs.readFileSync(path.join(__dirname, "../../firestore.rules"), "utf8") }] } }) });
   assert.equal(response.ok, true, await response.text());
   const serverApp = adminApp.initializeApp({ projectId }, "email-verification"), db = admin.getFirestore(serverApp), clients = [];
-  const client = (uid, verified) => {
+  const client = (uid, verified, firebase) => {
     const app = initializeApp({ projectId, apiKey: "emulator-only", appId: "emulator-only" }, `verification-${uid}-${clients.length}`);
-    const value = sdk.getFirestore(app), token = { sub: uid, ...(verified === undefined ? {} : { email_verified: verified }) };
+    const value = sdk.getFirestore(app), token = { sub: uid, ...(verified === undefined ? {} : { email_verified: verified }),
+      ...(firebase ? { firebase } : {}) };
     sdk.connectFirestoreEmulator(value, "127.0.0.1", 8189, { mockUserToken: token }); clients.push({ app, db: value }); return value;
   };
   const denied = promise => assert.rejects(promise, error => error.code === "permission-denied");
@@ -111,7 +112,56 @@ test("email verification: real Rules, atomic team creation and existing particip
       assert.equal((await db.doc("invites/Ab12Cd").get()).data().teamId, "verification-existing");
     });
     const join = loadJoinHandler(db, admin.FieldValue);
-    const request = (uid, emailVerified, code = "Ab12Cd") => ({ auth: { uid, token: { email_verified: emailVerified } }, data: { inviteCode: code, userName: "Synthetic participant" } });
+    const request = (uid, emailVerified, code = "Ab12Cd", firebase) => ({ auth: { uid, token: { email_verified: emailVerified, firebase } }, data: { inviteCode: code, userName: "Synthetic participant" } });
+    await t.test("every new social membership or team requires a saved profile and consent", async () => {
+      const uid = "social-new";
+      const firebase = { sign_in_provider: "password", identities: { "google.com": ["synthetic-provider-user"] } };
+      const value = client(uid, true, firebase);
+      const service = loadTeamService(value, sdk, { currentUser: { uid, emailVerified: true } });
+      const newTeam = { teamId: "verification-social-created", teamInviteCode: "So12ab" };
+      const priorTeam = "verification-existing";
+      const member = sdk.doc(value, "teams", priorTeam, "members", uid);
+      const invite = sdk.doc(value, "invites", "Sx12ab");
+      const create = () => service.createTeam(uid, "Synthetic social team", "Synthetic user", sport, newTeam);
+      const memberData = { role: "member", inviteCode: "Ab12Cd" };
+      const joinRequest = request(uid, true, "Ab12Cd", firebase);
+      const legalConsent = { minimumAgeConfirmed: true, minorConsentRequirementAcknowledged: true,
+        termsVersion: "synthetic-terms", privacyPolicyVersion: "synthetic-privacy" };
+      const assertIncomplete = async () => {
+        await denied(create());
+        await denied(sdk.setDoc(member, memberData));
+        await assert.rejects(join(joinRequest), { code: "failed-precondition" });
+        assert.equal((await db.doc("teams/" + newTeam.teamId).get()).exists, false);
+        assert.equal((await db.doc(`teams/${priorTeam}/members/${uid}`).get()).exists, false);
+      };
+
+      await assertIncomplete();
+      await denied(sdk.setDoc(invite, { teamId: priorTeam, active: true, createdBy: uid }));
+      // Neither a claimed team ID nor a whitespace-only profile establishes eligibility.
+      const profile = sdk.doc(value, "users", uid);
+      await sdk.setDoc(profile, { name: "　 ", legalConsent, teamIds: [priorTeam], activeTeamId: priorTeam });
+      await assertIncomplete();
+      await sdk.updateDoc(profile, { name: "Synthetic user", "legalConsent.minimumAgeConfirmed": false });
+      await assertIncomplete();
+      await sdk.updateDoc(profile, { legalConsent });
+
+      await create();
+      assert.equal((await join(joinRequest)).teamId, priorTeam);
+      assert.equal((await db.doc(`teams/${priorTeam}/members/${uid}`).get()).exists, true);
+    });
+    await t.test("a linked legacy member with a real prior membership can still create and join", async () => {
+      const uid = "social-legacy";
+      const firebase = { sign_in_provider: "apple.com", identities: {} };
+      const value = client(uid, true, firebase);
+      const service = loadTeamService(value, sdk, { currentUser: { uid, emailVerified: true } });
+      await db.doc(`users/${uid}`).set({ teamIds: ["verification-legacy"] });
+      await db.doc(`teams/verification-legacy/members/${uid}`).set({ role: "member" });
+      assert.equal((await join(request(uid, true, "Ab12Cd", firebase))).teamId, "verification-existing");
+      await db.doc(`users/${uid}`).update({ activeTeamId: "" });
+      await service.createTeam(uid, "Synthetic legacy", "Synthetic user", sport,
+        { teamId: "verification-social-legacy-created", teamInviteCode: "Sl12ab" });
+      assert.equal((await db.doc("teams/verification-social-legacy-created").get()).exists, true);
+    });
     await t.test("unverified callable requests are rejected before all database operations", async () => {
       let operations = 0; const rejectOnly = loadJoinHandler({ runTransaction() { operations++; assert.fail("No transaction for unverified users"); } }, admin.FieldValue);
       await assert.rejects(rejectOnly(request("unverified", false)), { code: "failed-precondition" }); assert.equal(operations, 0);

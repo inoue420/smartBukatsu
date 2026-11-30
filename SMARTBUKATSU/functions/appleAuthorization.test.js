@@ -1,7 +1,7 @@
 const { createHash, generateKeyPairSync, sign, verify } = require("node:crypto");
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { revokeAppleAuthorization, verifyAppleIdentity } = require("./appleAuthorization");
+const { revokeAppleAuthorization, verifyAppleIdentity, selectIosAppleRevocationSettings } = require("./appleAuthorization");
 
 const apple = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const team = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -10,9 +10,9 @@ const settings = { teamId: "team", clientId: "bundle", keyId: "team-key", privat
 const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
 const decode = value => JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
 
-function appleServer(claims = {}, failure) {
+function appleServer(claims = {}, failure, clientId = "bundle") {
   const requests = [];
-  const signed = `${encode({ alg: "RS256", kid: "apple-key" })}.${encode({ iss: "https://appleid.apple.com", aud: "bundle", sub: "provider-user", iat: now, exp: now + 300, ...claims })}`;
+  const signed = `${encode({ alg: "RS256", kid: "apple-key" })}.${encode({ iss: "https://appleid.apple.com", aud: clientId, sub: "provider-user", iat: now, exp: now + 300, ...claims })}`;
   const idToken = `${signed}.${sign("RSA-SHA256", Buffer.from(signed), apple.privateKey).toString("base64url")}`;
   const fetch = async (url, options) => {
     const action = url.split("/").at(-1);
@@ -20,10 +20,10 @@ function appleServer(claims = {}, failure) {
     if (action === failure) return { ok: false };
     if (action === "keys") return { ok: true, json: async () => ({ keys: [{ ...apple.publicKey.export({ format: "jwk" }), kid: "apple-key", alg: "RS256" }] }) };
     const form = Object.fromEntries(options.body);
-    assert.equal(form.client_id, "bundle");
+    assert.equal(form.client_id, clientId);
     const [header, secret, signature] = form.client_secret.split(".");
     assert.equal(decode(header).alg, "ES256");
-    assert.equal(decode(secret).sub, "bundle");
+    assert.equal(decode(secret).sub, clientId);
     assert.equal(verify("sha256", Buffer.from(`${header}.${secret}`), { key: team.publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(signature, "base64url")), true);
     if (action === "token") {
       assert.equal(form.code, "synthetic-code");
@@ -38,6 +38,30 @@ function appleServer(claims = {}, failure) {
 }
 
 const request = { code: "synthetic-code", providerUid: "provider-user", settings };
+
+test("native deletion uses the selected iOS application and rejects mismatched audiences", async () => {
+  const production = "com.sharprise.smartbukatsu";
+  const development = "com.sharprise.smartbukatsu.dev";
+  const config = {
+    ...settings, clientId: production,
+    iosClients: { [development]: { keyId: "dev-key" } },
+  };
+  assert.equal(selectIosAppleRevocationSettings(config), config);
+  assert.equal(selectIosAppleRevocationSettings(config, production), config);
+  assert.equal(selectIosAppleRevocationSettings(config, development).keyId, "dev-key");
+  assert.throws(() => selectIosAppleRevocationSettings(settings, development), /apple-configuration-invalid/);
+  assert.throws(() => selectIosAppleRevocationSettings(config, "com.example.unlisted"), /apple-configuration-invalid/);
+
+  for (const clientId of [production, development]) {
+    const selected = selectIosAppleRevocationSettings(config, clientId);
+    const a = appleServer({}, undefined, clientId);
+    await revokeAppleAuthorization({ ...request, settings: selected }, a.fetch, now);
+    assert.deepEqual(a.requests, ["token", "keys", "revoke"]);
+    const other = appleServer({ aud: clientId === production ? development : production }, undefined, clientId);
+    await assert.rejects(revokeAppleAuthorization({ ...request, settings: selected }, other.fetch, now), /apple-identity-invalid/);
+    assert.deepEqual(other.requests, ["token", "keys"]);
+  }
+});
 
 test("exchanges code and revokes only after confirming the signed Apple subject and client", async () => {
   const a = appleServer();

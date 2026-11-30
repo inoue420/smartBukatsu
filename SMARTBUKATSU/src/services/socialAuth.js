@@ -1,4 +1,5 @@
 import Constants from "expo-constants";
+import * as Application from "expo-application";
 import { requireOptionalNativeModule } from "expo-modules-core";
 import { Alert, Platform, TurboModuleRegistry } from "react-native";
 import {
@@ -96,7 +97,8 @@ async function acquireSocialCredential(method) {
     if (response.state !== state || !response.identityToken) throw authError("social-auth/invalid-response");
     const credential = new OAuthProvider(APPLE).credential({ idToken: response.identityToken, rawNonce });
     const suggestedName = [response.fullName?.familyName, response.fullName?.givenName].filter(Boolean).join(" ");
-    return { credential, appleAuthorizationCode: response.authorizationCode, applePlatform: "ios", suggestedName };
+    return { credential, appleAuthorizationCode: response.authorizationCode, applePlatform: "ios",
+      appleIosClientId: Application.applicationId, suggestedName };
   } catch (error) {
     if (error?.code === "ERR_REQUEST_CANCELED" || error?.code === "SIGN_IN_CANCELLED") return null;
     throw error;
@@ -134,7 +136,8 @@ export async function reauthenticateAccount(user, method, password) {
   requireCurrentUser(user, result.user);
   await user.getIdToken(true);
   requireCurrentUser(user);
-  return { appleAuthorizationCode: proof.appleAuthorizationCode, applePlatform: proof.applePlatform };
+  return { appleAuthorizationCode: proof.appleAuthorizationCode, applePlatform: proof.applePlatform,
+    ...(proof.appleIosClientId ? { appleIosClientId: proof.appleIosClientId } : {}) };
 }
 
 export async function linkSocialMethod(user, method, reauthMethod, password, consent) {

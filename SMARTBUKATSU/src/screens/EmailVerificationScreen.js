@@ -9,7 +9,6 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "../AuthContext";
-import { useTeamInvitation } from "../hooks/useTeamInvitation";
 import AccountDeletionAction from "../components/AccountDeletionAction";
 
 const EmailVerificationScreen = () => {
@@ -22,7 +21,6 @@ const EmailVerificationScreen = () => {
     pendingRegistration,
     restartTeamRegistration,
   } = useAuth();
-  const { clearInvitation } = useTeamInvitation();
   const [activeAction, setActiveAction] = useState(null);
 
   const runAction = async (action, callback) => {
@@ -39,9 +37,6 @@ const EmailVerificationScreen = () => {
     runAction("refresh", async () => {
       try {
         const verified = await refreshEmailVerification();
-        if (verified && pendingRegistration?.role === "member" && pendingRegistration.invitationId) {
-          clearInvitation(pendingRegistration.invitationId);
-        }
         if (!verified) {
           Alert.alert(
             "確認待ちです",

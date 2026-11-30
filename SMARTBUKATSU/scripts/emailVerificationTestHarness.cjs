@@ -16,11 +16,14 @@ function loadTeamService(db, sdk, auth, callable = () => async () => ({ data: { 
 
 function loadJoinHandler(firestore, FieldValue) {
   const source = fs.readFileSync(path.join(__dirname, "../functions/index.js"), "utf8");
-  const node = parse(source, { sourceType: "script" }).program.body.find(item =>
+  const declarations = parse(source, { sourceType: "script" }).program.body;
+  const guard = declarations.find(item => item.id?.name === "requireTeamRegistration");
+  const node = declarations.find(item =>
     item.expression?.left?.object?.name === "exports" && item.expression.left.property?.name === "joinTeamWithInvite");
   class HttpsError extends Error { constructor(code, message) { super(message); this.code = code; } }
   return new Function("onCall", "HttpsError", "firestore", "FieldValue", "normalizeTeamIds", "DEFAULT_MAX_TEAMS_PER_USER",
-    "SHARP_RISE_MAX_TEAMS_PER_USER", "SHARP_RISE_INVITE_CODE", "exports", source.slice(node.start, node.end) + "; return exports.joinTeamWithInvite;")(
+    "SHARP_RISE_MAX_TEAMS_PER_USER", "SHARP_RISE_INVITE_CODE", "exports",
+    source.slice(guard.start, guard.end) + "\n" + source.slice(node.start, node.end) + "; return exports.joinTeamWithInvite;")(
     (_options, fn) => fn, HttpsError, firestore, FieldValue,
     data => [...new Set([...(data.teamIds || []), ...(data.activeTeamId ? [data.activeTeamId] : [])])], 5, 100, "SyntheticDebug", {});
 }

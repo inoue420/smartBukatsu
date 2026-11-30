@@ -15,7 +15,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect } from "@react-navigation/native";
 import { useAuth } from "../AuthContext";
 import AccountDeletionAction from "../components/AccountDeletionAction";
-import { useTeamInvitation } from "../hooks/useTeamInvitation";
+import { completeTeamInvitation, useTeamInvitation } from "../hooks/useTeamInvitation";
 import { useNotifications } from "../NotificationContext";
 import { CUSTOM_SPORT_OPTIONS, SPORT_CATEGORIES, getSportsForCategory } from "../constants/sportsCategories";
 import {
@@ -199,7 +199,8 @@ const TeamSelectScreen = ({ navigation }) => {
         `所属できるチームは最大${joinTeamLimit}件までです。`,
       );
     }
-    if (!inviteCode.trim()) {
+    const submittedInviteCode = inviteCode.trim();
+    if (!submittedInviteCode) {
       return Alert.alert("エラー", "招待コードを入力してください。");
     }
 
@@ -209,12 +210,12 @@ const TeamSelectScreen = ({ navigation }) => {
     try {
       const result = existingInviteTeam
         ? await selectTeam(existingInviteTeam.id).then(() => ({ teamId: existingInviteTeam.id }))
-        : await joinAndSelectTeam(inviteCode, userName);
-      const invitationCleared = !pendingInvitation || clearInvitation(pendingInvitation.id);
-      if (invitationCleared) setInviteCode("");
+        : await joinAndSelectTeam(submittedInviteCode, userName);
       await loadTeams();
+      const remainingInvitation = completeTeamInvitation(pendingInvitation?.id, submittedInviteCode);
+      setInviteCode(remainingInvitation?.code ?? "");
       Alert.alert("チームに参加しました", "選択中のチームを切り替えました。");
-      if (invitationCleared) {
+      if (!remainingInvitation) {
         setReturnTeamId(result.teamId);
         selected = true;
       }
@@ -374,7 +375,9 @@ const TeamSelectScreen = ({ navigation }) => {
               <View style={{ marginBottom: 12 }}>
                 <Text>招待リンクからコードを入力しました。内容を確認して「参加する」を押してください。</Text>
                 {storageError && <Text>端末へ保存できませんでした。アプリを閉じた場合は招待リンクをもう一度押してください。</Text>}
-                <TouchableOpacity onPress={() => { clearInvitation(pendingInvitation.id); setInviteCode(""); }} disabled={teamActionsBusy}>
+                <TouchableOpacity disabled={teamActionsBusy} onPress={() => {
+                  if (clearInvitation(pendingInvitation.id)) setInviteCode("");
+                }}>
                   <Text style={{ color: "#0077cc", marginTop: 10 }}>この招待を取り消す</Text>
                 </TouchableOpacity>
               </View>

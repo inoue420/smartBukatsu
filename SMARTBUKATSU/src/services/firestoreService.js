@@ -864,7 +864,7 @@ export async function checkAccountDeletionEligibility() {
   return response.data;
 }
 
-export async function deleteCurrentUserAccount(expectedUser = auth.currentUser, { appleAuthorizationCode, applePlatform } = {}) {
+export async function deleteCurrentUserAccount(expectedUser = auth.currentUser, { appleAuthorizationCode, applePlatform, appleIosClientId } = {}) {
   const currentUser = auth.currentUser;
   if (!currentUser || currentUser !== expectedUser) {
     throw new Error("Authentication is required. Please sign in again.");
@@ -873,7 +873,11 @@ export async function deleteCurrentUserAccount(expectedUser = auth.currentUser, 
   await currentUser.getIdToken(true);
   if (auth.currentUser !== expectedUser) throw new Error("ログイン状態が変わりました。");
   const deleteAccount = httpsCallable(cloudFunctions, "deleteUserAccount");
-  const response = await deleteAccount({ expectedUid: expectedUser.uid, ...(appleAuthorizationCode ? { appleAuthorizationCode, applePlatform } : {}) });
+  const response = await deleteAccount({
+    expectedUid: expectedUser.uid,
+    ...(appleAuthorizationCode ? { appleAuthorizationCode, applePlatform } : {}),
+    ...(appleAuthorizationCode && applePlatform === "ios" && appleIosClientId ? { appleIosClientId } : {}),
+  });
   return response.data;
 }
 

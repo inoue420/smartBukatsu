@@ -147,6 +147,7 @@ async function authHarness() {
   const auth = { currentUser: null };
   const sdk = { doc: (...args) => args, getDoc: async () => ({ exists: () => true, data: () => ({}) }), setDoc: async () => {}, serverTimestamp: idle };
   const { AuthProvider } = load(path.join(root, "src/AuthContext.js"), { react: h.react,
+    "./hooks/useTeamInvitation": { completeTeamInvitation: () => null },
     "./utils/registrationProfile": registrationProfile,
     "firebase/auth": { onAuthStateChanged: (_auth, fn) => { authCallback = u => { auth.currentUser = u; return fn(u); }; return idle; } }, "firebase/firestore": sdk,
     "@react-native-async-storage/async-storage": { __esModule: true, default: { getItem: async () => null } },
@@ -206,7 +207,7 @@ async function screenHarness(os = "android", canGoBack = true) {
     reset: value => navigations.push({ teamId: auth.activeTeamId, route: value.routes[0].name }), getState: () => ({ routeNames: ["WorkspaceHome"] }) };
   const modules = {
     react: h.react, "react-native": { ActivityIndicator: "ActivityIndicator", Alert: { alert: (...args) => alerts.push(args) }, KeyboardAvoidingView: "KeyboardAvoidingView", Modal: "Modal", Platform: { OS: os }, ScrollView: "ScrollView", StyleSheet: { create: value => value }, Text: "Text", TextInput: "TextInput", TouchableOpacity: "TouchableOpacity", View: "View" },
-    "../hooks/useTeamInvitation": { useTeamInvitation: () => ({ pendingInvitation: null }) },
+    "../hooks/useTeamInvitation": { useTeamInvitation: () => ({ pendingInvitation: null }), completeTeamInvitation: () => null },
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" }, "@react-navigation/native": { useFocusEffect: fn => h.react.useEffect(fn, [fn]) },
     "@react-native-async-storage/async-storage": { __esModule: true, default: {} }, "firebase/auth": {}, "../firebase": { auth: {} },
     "../AuthContext": { useAuth: () => auth }, "../NotificationContext": { useNotifications: () => ({ unreadByTeam: {} }) },
