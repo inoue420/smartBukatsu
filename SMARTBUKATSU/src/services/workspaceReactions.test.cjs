@@ -147,8 +147,9 @@ test("the actual account deletion handler revokes membership before cleaning rea
   const handler = declaration.expression.right.arguments[1];
   const events = [], entry = { teamId: "synthetic", teamRef: { id: "synthetic" }, memberRef: "member", memberSnap: { exists: true } };
   let memberExists = true;
-  class HttpsError extends Error { constructor(code, message) { super(message); this.code = code; } }
+  class HttpsError extends Error { constructor(code, message, details) { super(message); this.code = code; this.details = details; } }
   const remove = async (name) => { events.push(name); return 0; };
+  let apple = false, revokeFails = false;
   const fn = vm.runInNewContext(`(${source.slice(handler.start, handler.end)})`, {
     HttpsError, assertRecentAuthentication() {}, assertAccountDeletionEligible() {},
     getAccountDeletionContext: async () => ({ teamEntries: [entry], userRef: "user" }),
@@ -159,15 +160,42 @@ test("the actual account deletion handler revokes membership before cleaning rea
     guardianAbsences: { removeLinks: () => remove("guardianLinks"), async anonymizeTeam() {
       assert.equal(memberExists, false, "proxy writes must be revoked before identity cleanup"); events.push("guardianAbsences"); return 1;
     } },
+    membership: { anonymizeTeam: () => remove("membershipArchive") },
+    operatorGuidance: { anonymizeAccount: () => remove("operatorGuidance") },
+    appleRevocationSettings: { value: () => "{}" },
+    getAndroidAppleSettings: () => ({ clientId: "synthetic-services-id", redirectUri: "https://auth.example.invalid/apple-return" }),
+    revokeAppleAuthorization: async ({ code, providerUid, settings }) => {
+      assert.equal(code, "synthetic-code"); assert.equal(providerUid, "synthetic-apple-sub");
+      assert.equal(settings.clientId, "synthetic-services-id");
+      assert.equal(settings.redirectUri, "https://auth.example.invalid/apple-return");
+      events.push("appleRevoke"); if (revokeFails) throw new Error("Apple is offline");
+    },
     firestore: { bulkWriter: () => ({ delete() { events.push("membershipQueued"); }, async close() { memberExists = false; events.push("membershipRevoked"); } }),
       recursiveDelete: () => remove("userData") },
-    removeNotificationPushTokenRegistrations: () => remove("tokens"), getAuth: () => ({ deleteUser: () => remove("auth") }), logger: { error() {} },
+    removeNotificationPushTokenRegistrations: () => remove("tokens"), getAuth: () => ({
+      getUser: async () => ({ providerData: apple ? [{ providerId: "apple.com", uid: "synthetic-apple-sub" }] : [] }),
+      deleteUser: () => remove("auth"),
+    }), logger: { error() {} },
   });
   const result = await fn({ auth: { uid: "synthetic-user" } });
   assert.equal(result.deleted, true); assert.ok(events.indexOf("membershipRevoked") < events.indexOf("reactions"));
   assert.ok(events.indexOf("reactions") < events.indexOf("userData"));
   assert.ok(events.indexOf("membershipRevoked") < events.indexOf("guardianAbsences"));
   assert.ok(events.indexOf("guardianAbsences") < events.indexOf("userData"));
+  events.length = 0;
+  apple = true;
+  const auth = { uid: "synthetic-user", token: { firebase: { sign_in_provider: "apple.com" } } };
+  await assert.rejects(fn({ auth, data: { expectedUid: "other" } }), { code: "permission-denied" });
+  await assert.rejects(fn({ auth }), error => error.details?.reason === "apple-reauth-required");
+  assert.deepEqual(events, []);
+  revokeFails = true;
+  const data = { expectedUid: auth.uid, appleAuthorizationCode: "synthetic-code", applePlatform: "android" };
+  await assert.rejects(fn({ auth, data }), error => error.details?.reason === "apple-revoke-failed");
+  assert.deepEqual(events, ["appleRevoke"]);
+  events.length = 0;
+  revokeFails = false;
+  assert.equal((await fn({ auth, data })).deleted, true);
+  assert.equal(events[0], "appleRevoke");
 });
 test("service reads an own receipt and a single server-checked detail document, with no list query", async () => {
   const reads = [], sends = [];

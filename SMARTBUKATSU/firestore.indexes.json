@@ -194,6 +194,12 @@
   ],
   "fieldOverrides": [
     {
+      "collectionGroup": "androidAppleSignInHandoffs",
+      "fieldPath": "expiresAt",
+      "ttl": true,
+      "indexes": []
+    },
+    {
       "collectionGroup": "attachmentUploads",
       "fieldPath": "createdAt",
       "indexes": [

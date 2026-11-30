@@ -19,7 +19,6 @@ import {
 import {
   doc,
   getDoc,
-  serverTimestamp,
   setDoc,
 } from "firebase/firestore";
 import { setPushRegistrationSession, unregisterPushTokenForCurrentDevice } from "./services/notificationService";
@@ -30,10 +29,12 @@ import {
   createRegistrationTeamIdentity,
   executeRegistration,
   joinTeamWithInvite,
+  saveRegistrationProfile,
   switchActiveTeam,
 } from "./services/firestoreService";
 import { createPendingRegistrationStore } from "./utils/pendingRegistration";
 import { subscribeAdAgeProfile } from "./services/adAgeProfileService";
+import { needsRegistrationProfile } from "./utils/registrationProfile";
 
 const AuthContext = createContext(null);
 const registrationStore = createPendingRegistrationStore(AsyncStorage);
@@ -57,6 +58,8 @@ export function AuthProvider({ children }) {
   const [registrationReady, setRegistrationReady] = useState(false);
   const [registrationReadFailed, setRegistrationReadFailed] = useState(false);
   const [verificationRequested, setVerificationRequested] = useState(false);
+  const [registrationProfile, setRegistrationProfile] = useState(null);
+  const [nameSuggestion, setNameSuggestion] = useState(null);
   const verificationActionRef = useRef(null);
   const authFlowRef = useRef(null);
   const authUserRef = useRef(null);
@@ -71,8 +74,10 @@ export function AuthProvider({ children }) {
       teamSwitchRef.current = null;
       setIsTeamSwitching(false);
       setUser(u || null);
+      setNameSuggestion(suggestion => suggestion?.uid === u?.uid ? suggestion : null);
       setIsEmailVerified(Boolean(u?.emailVerified));
       setPendingRegistration(null);
+      setRegistrationProfile(null);
       setRegistrationReady(false);
       setRegistrationReadFailed(false);
       setVerificationRequested(false);
@@ -111,31 +116,16 @@ export function AuthProvider({ children }) {
         const ref = doc(db, "users", u.uid);
         const snap = await getDoc(ref);
         if (authUserRef.current !== u) return;
-        if (!snap.exists()) {
-          if (isSigningUp || draft || readFailed || !u.emailVerified) {
-            setEmailVerificationRequired(true);
-          } else {
-            await setDoc(
-              ref,
-              {
-                activeTeamId: "",
-                teamIds: [],
-                createdAt: serverTimestamp(),
-                emailVerificationRequired: false,
-              },
-              { merge: true },
-            );
-            if (authUserRef.current !== u) return;
-            setEmailVerificationRequired(false);
-          }
-        } else {
-          setEmailVerificationRequired(
-            snap.data()?.emailVerificationRequired === true,
-          );
+        const profile = snap.exists() ? snap.data() : null;
+        setEmailVerificationRequired(!profile || profile.emailVerificationRequired === true);
+        if (!isSigningUp && !draft && !readFailed && needsRegistrationProfile(u, profile)) {
+          setRegistrationProfile({ status: "required", name: profile?.name || "" });
         }
-      } catch (error) {
-        console.log("ユーザー情報の取得エラー:", error);
-        if (authUserRef.current === u) setEmailVerificationRequired(true);
+      } catch {
+        if (authUserRef.current === u) {
+          setEmailVerificationRequired(true);
+          if (!isSigningUp) setRegistrationProfile({ status: "failed" });
+        }
       } finally {
         if (authUserRef.current === u) setLoading(false);
       }
@@ -302,13 +292,14 @@ export function AuthProvider({ children }) {
       await sendPasswordResetEmail(auth, email.trim());
     };
     const signOut = async () => {
+      const current = auth.currentUser;
       try {
         await unregisterPushTokenForCurrentDevice();
       } catch {
         console.log("ログアウト前の通知端末解除に失敗しました。");
       }
       try {
-        await fbSignOut(auth);
+        if (auth.currentUser === current) await fbSignOut(auth);
       } catch (error) {
         setPushRegistrationSession(auth.currentUser?.uid);
         throw error;
@@ -319,6 +310,36 @@ export function AuthProvider({ children }) {
         throw new Error("ログイン中のユーザーを確認できませんでした。");
       }
       await sendEmailVerification(auth.currentUser);
+    };
+    const retryRegistrationProfile = async () => {
+      const current = auth.currentUser;
+      if (!current || authUserRef.current !== current) return;
+      const draft = await registrationStore.read(current.uid);
+      const snap = await getDoc(doc(db, "users", current.uid));
+      if (auth.currentUser !== current || authUserRef.current !== current) return;
+      const profile = snap.exists() ? snap.data() : null;
+      setPendingRegistration(draft);
+      setRegistrationReady(true);
+      setRegistrationReadFailed(false);
+      setEmailVerificationRequired(!profile || profile.emailVerificationRequired === true);
+      setRegistrationProfile(!draft && needsRegistrationProfile(current, profile)
+        ? { status: "required", name: profile?.name || "" } : null);
+    };
+    const completeRegistrationProfile = async (name, consent) => {
+      const current = auth.currentUser;
+      if (!current || authUserRef.current !== current || registrationProfile?.status !== "required") {
+        throw new Error("登録状態を確認できませんでした。");
+      }
+      const confirmedName = await saveRegistrationProfile(current.uid, name, consent);
+      if (auth.currentUser !== current || authUserRef.current !== current) return;
+      setUserName(confirmedName);
+      setEmailVerificationRequired(true);
+      setRegistrationProfile(null);
+      if (!current.emailVerified) {
+        // The verification screen offers retry even if this first send fails.
+        try { await sendEmailVerification(current); }
+        catch { console.log("初回の確認メールを送信できませんでした。"); }
+      }
     };
     const refreshEmailVerification = () => {
       const current = auth.currentUser;
@@ -368,6 +389,7 @@ export function AuthProvider({ children }) {
             setTeamAccessRevoked(false);
           }
           setRegistrationReady(true);
+          if (!draft && registrationReadFailed) await retryRegistrationProfile();
           setRegistrationReadFailed(false);
           setVerificationRequested(false);
           setIsEmailVerified(true);
@@ -444,6 +466,7 @@ export function AuthProvider({ children }) {
     });
     // These operations have already persisted membership and activeTeamId.
     const runVerifiedTeamSelection = (save) => runTeamSelection((uid) => {
+      if (registrationProfile) throw new Error("先に初回登録を完了してください。");
       if (auth.currentUser?.emailVerified !== true) {
         setVerificationRequested(true);
         throw new Error("メールアドレスの確認後、チームへの参加・作成をもう一度お試しください。");
@@ -466,6 +489,14 @@ export function AuthProvider({ children }) {
         setRegistrationReady(true);
         setPendingRegistration(draft);
         if (draft) throw new Error("完了していない登録があります。確認画面で登録を完了してください。");
+        const profile = await getDoc(doc(db, "users", uid));
+        if (auth.currentUser !== current || authUserRef.current !== current) {
+          throw new Error("ログイン状態が変わりました。もう一度ログインしてください。");
+        }
+        if (needsRegistrationProfile(current, profile.data())) {
+          setRegistrationProfile({ status: "required", name: profile.data()?.name || "" });
+          throw new Error("先に初回登録を完了してください。");
+        }
         return save(uid);
       })();
     });
@@ -495,6 +526,11 @@ export function AuthProvider({ children }) {
       emailVerificationRequired,
       isEmailVerified,
       pendingRegistration,
+      registrationProfile,
+      suggestedName: nameSuggestion?.uid === user?.uid ? nameSuggestion?.suggestedName : undefined,
+      setNameSuggestion,
+      retryRegistrationProfile,
+      completeRegistrationProfile,
       emailVerificationPending:
         Boolean(user) && ((!registrationReady && !(registrationReadFailed && teamIds.length > 0)) || Boolean(pendingRegistration) ||
           ((emailVerificationRequired || verificationRequested) && !isEmailVerified)),
@@ -525,13 +561,15 @@ export function AuthProvider({ children }) {
     isEmailVerified,
     pendingRegistration,
     registrationReady,
+    registrationProfile,
+    nameSuggestion,
     registrationReadFailed,
     verificationRequested,
     teamAccessRevoked,
   ]);
 
   useEffect(() => {
-    if (!user?.uid || loading || api.emailVerificationPending) return undefined;
+    if (!user?.uid || loading || api.emailVerificationPending || registrationProfile) return undefined;
     let active = true;
     setAdAgeConfirmation(null);
     const stop = subscribeAdAgeProfile(user.uid, profile => {
@@ -540,7 +578,7 @@ export function AuthProvider({ children }) {
       }
     });
     return () => { active = false; stop(); };
-  }, [user, loading, api.emailVerificationPending]);
+  }, [user, loading, api.emailVerificationPending, registrationProfile]);
 
   return <AuthContext.Provider value={api}>{children}</AuthContext.Provider>;
 }

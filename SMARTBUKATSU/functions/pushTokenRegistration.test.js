@@ -43,7 +43,7 @@ function harness(source = fs.readFileSync(path.join(__dirname, "notifications.js
       if (name === "firebase-functions/v2/firestore") return { onDocumentWritten: (_config, handler) => handler };
       if (name === "firebase-functions/v2/scheduler") return { onSchedule: (_config, handler) => handler };
       if (name === "firebase-functions/logger") return { info() {}, warn() {}, error() {} };
-      if (["./notificationCore", "./workspaceAudience", "node:crypto"].includes(name)) return require(name);
+      if (["./notificationCore", "./workspaceAudience", "./membershipCore", "node:crypto"].includes(name)) return require(name);
       throw new Error(name);
     }, fetch() { assert.fail("registration must not send a notification"); },
   });

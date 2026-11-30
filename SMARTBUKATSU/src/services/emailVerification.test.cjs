@@ -2,6 +2,7 @@ const test = require("node:test"), assert = require("node:assert/strict");
 const { load, renderHarness } = require("../../scripts/calendarWeekStartTestHarness.cjs");
 const { loadTeamService, loadJoinHandler } = require("../../scripts/emailVerificationTestHarness.cjs");
 const { createPendingRegistrationStore } = require("../utils/pendingRegistration");
+const registrationProfile = require("../utils/registrationProfile");
 const idle = () => {}, tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const consent = { minimumAgeConfirmed: true, minorConsentRequirementAcknowledged: true, termsAccepted: true, privacyPolicyAcknowledged: true };
@@ -32,6 +33,7 @@ test("ad age eligibility uses only the verified user profile and never survives 
   assert.equal(a.value().adProfileResolved, true); assert.equal(a.value().adMinimumAgeConfirmed, true);
   assert.equal(a.value().adAdultConfirmed, true);
   assert.equal(a.subscriptions.filter(item => item.name === "authUser").length, 1);
+  a.addProfile("age-b", { activeTeamId: "other-team" });
   await a.changeUser({ uid: "age-b", emailVerified: true });
   assert.equal(a.value().adProfileResolved, false); assert.equal(a.value().adMinimumAgeConfirmed, false);
   oldWatch.next({ exists: () => true, data: () => ({ legalConsent: { minimumAgeConfirmed: true, minimumAge: 13 } }) });
@@ -80,6 +82,7 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
     getIdToken: async force => { calls.push(["token", force]); if (env.tokenFailure) throw new Error("token offline"); } };
   const env = { h, calls, auth, storage, current, verifiedOnReload: false };
   const profiles = new Map(profile ? [[existing?.uid || current.uid, profile]] : []);
+  env.addProfile = (uid, data) => profiles.set(uid, data);
   const executeRegistration = async (...args) => { calls.push(["profile", ...args]);
     if (env.profileFailure) throw new Error("profile offline");
     profiles.set(args[0], { name: args[2], emailVerificationRequired: true }); };
@@ -89,6 +92,7 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
   const { AuthProvider } = load("src/AuthContext.js", { react: h.react,
     "@react-native-async-storage/async-storage": { __esModule: true, default: storage },
     "./utils/pendingRegistration": { createPendingRegistrationStore },
+    "./utils/registrationProfile": registrationProfile,
     "./firebase": { auth, db: "demo" },
     "firebase/auth": { onAuthStateChanged: (_auth, fn) => { callback = fn; return idle; },
       createUserWithEmailAndPassword: async () => { auth.currentUser = current; authEvent = callback(current); return { user: current }; },
@@ -108,7 +112,13 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
       (env.subscriptions ||= []).push(subscription);
       return () => { subscription.stopped = true; };
     } },
-    "./services/firestoreService": { executeRegistration, createRegistrationTeamIdentity: () => ({ teamId: "stable-team", teamInviteCode: "Ab12Cd" }),
+    "./services/firestoreService": { executeRegistration, saveRegistrationProfile: async (uid, name, legalConsent) => {
+      if (!Object.values(legalConsent).every(Boolean)) throw new Error("利用条件");
+      if (env.profileFailure) throw new Error("profile offline");
+      profiles.set(uid, { name, emailVerificationRequired: true, legalConsent: { ...legalConsent, termsVersion: "v1", privacyPolicyVersion: "v1" } });
+      calls.push(["completedProfile", uid, name]);
+      return name;
+    }, createRegistrationTeamIdentity: () => ({ teamId: "stable-team", teamInviteCode: "Ab12Cd" }),
       createTeam: saveTeam("create"), joinTeamWithInvite: saveTeam("join"), switchActiveTeam: async (_uid, teamId) => { calls.push(["switch", teamId]); } },
   });
   h.mount(() => AuthProvider({ children: null }));
@@ -304,6 +314,7 @@ for (const os of ["android", "ios"]) test(`${os}: confirmation clears only the c
   const native = Object.fromEntries(["ActivityIndicator", "Text", "View", "TouchableOpacity"].map(name => [name, name]));
   native.StyleSheet = { create: value => value }; native.Alert = { alert: (...args) => alerts.push(args) };
   const Screen = load("src/screens/EmailVerificationScreen.js", { react: h.react, "react-native": native,
+    "../components/AccountDeletionAction": { __esModule: true, default: "AccountDeletionAction" },
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
     "../hooks/useTeamInvitation": { useTeamInvitation: () => ({ clearInvitation: id => cleared.push(id) }) },
     "../AuthContext": { useAuth: () => ({ user: { email: "synthetic@example.invalid" }, isEmailVerified: verified,
@@ -385,14 +396,58 @@ test("normalizing legacy IDs does not overwrite another concurrently remembered 
 });
 
 test("deferred registration writes consent/profile only; existing immediate callers also cannot save an unverified team", async () => {
-  const a = teamEnvironment(), profiles = []; a.sdk.setDoc = async (...args) => profiles.push(args);
+  const a = teamEnvironment(), profiles = [];
+  a.sdk.runTransaction = (_db, write) => write({ get: a.sdk.getDoc, set: (ref, update, options) => {
+    profiles.push([ref, update, options]); a.data.set(ref.path, { ...a.data.get(ref.path), ...update });
+  } });
   const service = loadTeamService("demo", a.sdk, a.auth);
   a.auth.currentUser.emailVerified = false;
   const result = await service.executeRegistration("synthetic", "admin", "User", "Team", "", { legalConsent: consent, deferTeam: true });
-  assert.equal(result.type, "pending"); assert.equal(profiles.length, 1); assert.equal(a.data.size, 0);
+  assert.equal(result.type, "pending"); assert.equal(profiles.length, 1); assert.equal(a.data.size, 1);
   assert.equal(profiles[0][1].legalConsent.termsVersion, "synthetic-terms");
   assert.equal(profiles[0][1].legalConsent.privacyPolicyVersion, "synthetic-privacy");
+  a.data.get("users/synthetic").teamIds = ["existing-team"];
+  assert.equal(await service.saveRegistrationProfile("synthetic", "Another name", consent), "User");
+  assert.equal(profiles.length, 1);
+  assert.deepEqual(a.data.get("users/synthetic").teamIds, ["existing-team"]);
   await assert.rejects(service.executeRegistration("synthetic", "member", "User", "", "Ab12Cd", { legalConsent: {} }), /利用条件/);
+});
+
+test("verified Google user resumes an absent profile, confirms consent once and uses the existing team flow", async () => {
+  const user = { uid: "new-google", emailVerified: true, providerData: [{ providerId: "google.com" }] };
+  const a = await authHarness(storageEnvironment(), user);
+  assert.equal(a.value().registrationProfile.status, "required");
+  await assert.rejects(a.value().joinAndSelectTeam("Ab12Cd", "User"), /初回登録/);
+  await assert.rejects(a.value().completeRegistrationProfile("User", { ...consent, termsAccepted: false }), /利用条件/);
+  a.profileFailure = true;
+  await assert.rejects(a.value().completeRegistrationProfile("User", consent), /profile offline/);
+  assert.equal(a.value().registrationProfile.status, "required");
+  a.profileFailure = false;
+  await a.value().completeRegistrationProfile("User", consent);
+  assert.equal(a.value().registrationProfile, null);
+  assert.equal(a.value().emailVerificationPending, false);
+  await a.changeUser(null);
+  await a.changeUser(user);
+  assert.equal(a.value().registrationProfile, null);
+  assert.equal(a.calls.some(call => call[0] === "mail"), false);
+  await a.value().joinAndSelectTeam("Ab12Cd", "User");
+  assert.equal(a.value().activeTeamId, "joined-team");
+  a.h.unmount();
+});
+
+test("legacy members keep their teams after linking; missing email and Apple profiles are recovered", async () => {
+  for (const providerId of ["password", "apple.com"]) {
+    const user = { uid: "interrupted", emailVerified: false, providerData: [{ providerId }] };
+    const a = await authHarness(storageEnvironment(), user);
+    assert.equal(a.value().registrationProfile.status, "required");
+    await a.value().completeRegistrationProfile("User", consent);
+    assert.equal(a.value().emailVerificationPending, true);
+    assert.equal(a.calls.filter(call => call[0] === "mail").length, 1);
+    a.h.unmount();
+  }
+  const legacy = await authHarness(storageEnvironment(), { uid: "legacy", emailVerified: true, providerData: [{ providerId: "google.com" }] }, { activeTeamId: "legacy-team" });
+  assert.equal(legacy.value().registrationProfile, null);
+  legacy.h.unmount();
 });
 
 test("callable rejects missing or unverified authentication before starting a transaction", async () => {

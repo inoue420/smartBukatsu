@@ -24,7 +24,7 @@ async function status() {
 
 function command(file, args) {
   const result = spawnSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 15000 });
-  if (result.error || result.status !== 0) throw new Error("USB command failed. Check the connected, authorized device.");
+  if (result.error || result.status !== 0) throw new Error("ADB command failed. Check the selected Android target.");
   return result.stdout;
 }
 
@@ -53,6 +53,13 @@ async function freePort(port) {
   });
 }
 
+async function captureJoinReady(fetchResponse = fetch) {
+  const response = await fetchResponse(`http://127.0.0.1:${ports.functions}/${CAPTURE_PROJECT}/asia-northeast1/joinTeamWithInvite`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ data: {} }), signal: AbortSignal.timeout(2500),
+  });
+  return response.status === 401 && (await response.json()).error?.status === "UNAUTHENTICATED";
+}
+
 async function worker() {
   fs.mkdirSync(runtime, { recursive: true });
   const lock = path.join(runtime, "worker.lock");
@@ -60,6 +67,7 @@ async function worker() {
   fs.writeSync(lockFd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
   const children = [], forwarded = [], token = crypto.randomBytes(32).toString("hex");
   let server, stopping = false, ready = false, adb, serial;
+  const androidTarget = process.env.CAPTURE_ANDROID_TARGET || "usb";
   const env = { ...process.env, SMARTBUKATSU_CAPTURE: "1", APP_VARIANT: "development", EXPO_NO_DOTENV: "1",
     GCLOUD_PROJECT: CAPTURE_PROJECT, GOOGLE_CLOUD_PROJECT: CAPTURE_PROJECT,
     FIRESTORE_EMULATOR_HOST: `127.0.0.1:${ports.firestore}`, FIREBASE_AUTH_EMULATOR_HOST: `127.0.0.1:${ports.auth}`,
@@ -92,10 +100,13 @@ async function worker() {
     return child;
   }
   try {
+    if (androidTarget !== "usb" && androidTarget !== "emulator") throw new Error("CAPTURE_ANDROID_TARGET must be usb or emulator.");
     for (const port of [...Object.values(ports), 4403, 4503, 9153]) await freePort(port);
     if (!fs.existsSync(java)) throw new Error("Java 21+ is required. Set CAPTURE_JAVA to an existing java.exe.");
-    adb = adbPath(); serial = command(adb, ["-d", "get-serialno"]).trim();
-    if (!serial || serial === "unknown") throw new Error("Connect exactly one USB device.");
+    adb = adbPath(); serial = command(adb, [androidTarget === "emulator" ? "-e" : "-d", "get-serialno"]).trim();
+    if (!serial || serial === "unknown" || (androidTarget === "emulator" && !/^emulator-\d+$/.test(serial))) {
+      throw new Error("Connect exactly one USB device or start one local Android emulator, according to the selected target.");
+    }
     const reverse = command(adb, ["-s", serial, "reverse", "--list"]);
     if (Object.values(ports).some((port) => reverse.includes(`tcp:${port} `))) throw new Error("Capture USB ports are already forwarded. Existing forwarding was not changed.");
     const functionsDir = path.join(runtime, "functions"); fs.mkdirSync(functionsDir, { recursive: true });
@@ -104,6 +115,8 @@ async function worker() {
     fs.writeFileSync(path.join(functionsDir, "package.json"), JSON.stringify({ private: true, main: "index.cjs", engines: { node: "22" },
       dependencies: JSON.parse(fs.readFileSync(path.join(root, "functions/package.json"))).dependencies }));
     fs.writeFileSync(path.join(functionsDir, "index.cjs"), `module.exports = require(${JSON.stringify(path.join(__dirname, "functions/index.cjs"))});\n`);
+    // Firebase discovers parameters declared in the shared entry point, including unexported YouTube handlers.
+    fs.writeFileSync(path.join(functionsDir, `.env.${CAPTURE_PROJECT}`), "YOUTUBE_UPLOAD_ROSTER_PATH=teams/capture-team/members/{uid}\n");
     for (const file of ["firestore.rules", "firestore.indexes.json", "storage.rules"]) fs.copyFileSync(path.join(root, file), path.join(runtime, file));
     const config = { functions: [{ source: "functions", codebase: "capture" }],
       firestore: { rules: "firestore.rules", indexes: "firestore.indexes.json" }, storage: { rules: "storage.rules" },
@@ -115,7 +128,7 @@ async function worker() {
     await require("./media.cjs").makeMedia(path.join(runtime, "media"));
     server = http.createServer((req, res) => {
       if (req.url === "/status" && req.method === "GET") {
-        res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify({ projectId: CAPTURE_PROJECT, running: true, ready, ports })); return;
+        res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify({ projectId: CAPTURE_PROJECT, running: true, ready, ports, androidTarget, mockSocialAuth: env.SMARTBUKATSU_CAPTURE_SOCIAL_AUTH === "1" })); return;
       }
       if (req.url === "/stop" && req.method === "POST" && req.headers["x-capture-token"] === token) { res.end("stopping", () => { void stop(); }); return; }
       const name = { "/practice.webm": "practice.webm", "/court.png": "court.png" }[req.url];
@@ -141,9 +154,9 @@ async function worker() {
       try {
         const response = await fetch("http://127.0.0.1:4403/emulators", { signal: AbortSignal.timeout(1500) });
         const data = await response.json();
-        if (["auth", "firestore", "functions", "storage"].every((key) => data[key]?.port === ports[key])) break;
+        if (["auth", "firestore", "functions", "storage"].every((key) => data[key]?.port === ports[key]) && await captureJoinReady()) break;
       } catch {}
-      if (Date.now() > deadline) throw new Error("Local emulators did not become ready. See runtime/firebase.log.");
+      if (Date.now() > deadline) throw new Error("Local emulators or the team-join function did not become ready. See runtime/firebase.log.");
       await sleep(500);
     }
     // The parent worker also uses these emulator-only SDK settings for seeding.
@@ -189,13 +202,14 @@ async function main(action) {
     console.log("Capture services stopped; USB forwarding created by this session was removed."); return;
   }
   if (action === "open") {
-    if (!(await status()).ready) throw new Error("Start and verify the local capture environment first.");
+    const current = await status();
+    if (!current.ready) throw new Error("Start and verify the local capture environment first.");
     const adb = adbPath();
     const url = `smartbukatsu-dev://expo-development-client/?url=${encodeURIComponent(`http://127.0.0.1:${ports.metro}`)}`;
-    command(adb, ["-d", "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url, "-p", "com.sharprise.smartbukatsu.dev"]);
+    command(adb, [current.androidTarget === "emulator" ? "-e" : "-d", "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url, "-p", "com.sharprise.smartbukatsu.dev"]);
     console.log("Opened the installed development build with the local capture server."); return;
   }
   throw new Error("Use start, status, open, or stop.");
 }
 if (require.main === module) main(process.argv[2]).catch((error) => { console.error(error.message); process.exitCode = 1; });
-module.exports = { status };
+module.exports = { status, captureJoinReady };

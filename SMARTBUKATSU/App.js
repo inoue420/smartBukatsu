@@ -48,6 +48,7 @@ import {
 // 画面
 import LoginScreen from "./src/screens/LoginScreen";
 import EmailVerificationScreen from "./src/screens/EmailVerificationScreen";
+import RegistrationProfileScreen from "./src/screens/RegistrationProfileScreen";
 import TeamSelectScreen from "./src/screens/TeamSelectScreen";
 import WorkspaceHomeScreen from "./src/screens/WorkspaceHomeScreen";
 import NoticeBoardScreen from "./src/screens/NoticeBoardScreen";
@@ -91,6 +92,7 @@ function AppContent() {
     currentMemberProfile,
     activeTeamId,
     emailVerificationPending,
+    registrationProfile,
     teamSelectionRequired,
     isAdmin: authIsAdmin,
     loading: authLoading,
@@ -496,7 +498,7 @@ function AppContent() {
         onReady={handleNavigationReady}
         onStateChange={handleNavigationStateChange}
       >
-        <Stack.Navigator screenOptions={{ headerShown: false }} screenListeners={{
+        <Stack.Navigator key={user?.uid || "signed-out"} screenOptions={{ headerShown: false }} screenListeners={{
           transitionStart: event => navigationTransitions.current.start(event),
           transitionEnd: event => navigationTransitions.current.end(event),
           gestureCancel: event => {
@@ -507,6 +509,8 @@ function AppContent() {
         }}>
         {!user ? (
           <Stack.Screen name="Login" component={LoginScreen} />
+        ) : registrationProfile ? (
+          <Stack.Screen name="RegistrationProfile" component={RegistrationProfileScreen} />
         ) : emailVerificationPending ? (
           <Stack.Screen name="EmailVerification" component={EmailVerificationScreen} />
         ) : teamSelectionRequired || pendingInvitation ? (

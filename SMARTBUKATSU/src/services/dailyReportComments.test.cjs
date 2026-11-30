@@ -64,6 +64,7 @@ function screenHarness(screen, overrides = {}, os = "android") {
     navigation: { setParams: idle }, route: { params: { reportId: "report" } }, setDailyReports: idle, setPosts: idle };
   const file = path.join(root, `src/screens/${screen}.js`), storage = overrides.draftStorage || new Map();
   const modules = { react: h.react, "../AuthContext": { useAuth: () => auth },
+    "../services/socialAuth": { hasAuthMethod: () => false, reauthenticationMethods: () => [] },
     "../utils/teamInvitation": require("../utils/teamInvitation"),
     "react-native": Object.fromEntries(["View", "Text", "TextInput", "TouchableOpacity", "ScrollView", "Modal", "KeyboardAvoidingView", "ActivityIndicator", "Image", "Switch"].map(name => [name, name])),
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
@@ -193,6 +194,11 @@ test("offline submission remains a scoped persistent draft and is sent manually 
   assert.equal(restored.writes.filter(w => w[0] === "create").length, 0);
   restored.change({}, { activeTeamId: "other" }); await tick(); restored.h.render();
   assert.equal(restored.h.find(n => n.type === "TextInput" && n.props.placeholder?.startsWith("今日の練習")).props.value, "");
+  storage.set("diary_draft_Coach", JSON.stringify({ reflection: "Unattributed legacy draft" }));
+  restored.change({ currentUserUid: "other-coach" }, { user: { uid: "other-coach" }, activeTeamId: "team" });
+  await tick(); restored.h.render();
+  assert.equal(restored.h.find(n => n.type === "TextInput" && n.props.placeholder?.startsWith("今日の練習")).props.value, "");
+  assert.equal(restored.alerts.some(alert => alert[0] === "以前の下書きがあります"), false);
   assert.equal(JSON.parse(storage.get("diary_draft_v2_team_coach")).reflection, "Offline unsent draft"); restored.h.unmount();
 });
 

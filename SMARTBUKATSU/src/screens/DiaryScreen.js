@@ -399,28 +399,6 @@ const DiaryScreen = ({
           setAttachments(draft.attachments || []);
           setRemovedAttachments(draft.removedAttachments || []);
           setHighlightLink(draft.highlightLink || "");
-        } else {
-          // The old key has no team/UID. Import only after an explicit choice;
-          // retain it when declined, rather than assigning it to another team.
-          const legacy = await AsyncStorage.getItem(`diary_draft_${currentUser}`);
-          if (legacy && live && JSON.parse(legacy).reflection) {
-            await new Promise((resolve) => Alert.alert("以前の下書きがあります",
-              "旧形式の下書きには所属チームの情報がありません。現在のチームの下書きとして復元しますか？", [
-                { text: "復元しない", style: "cancel", onPress: resolve },
-                { text: "復元する", onPress: () => {
-                  if (live) {
-                    const draft = JSON.parse(legacy);
-                    setReflection(draft.reflection || ""); setMemo(draft.memo || "");
-                    setReportDate(draft.reportDate || getTodayString()); setCondition(draft.condition || "良い");
-                    setFatigue(normalizeMedicalScaleValue(draft.fatigue, draft.medicalScaleVersion));
-                    setIsParticipating(draft.isParticipating || "通常"); setHasPain(draft.hasPain || false);
-                    setPainPart(draft.painPart || ""); setPainLevel(normalizeMedicalScaleValue(draft.painLevel, draft.medicalScaleVersion));
-                    setSinceWhen(draft.sinceWhen || ""); setTreatment(draft.treatment || ""); setAchievement(draft.achievement ?? 3);
-                  }
-                  resolve();
-                } },
-              ], { cancelable: false }));
-          }
         }
       } catch (error) {
         console.log("下書き読み込みエラー:", error);

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   View,
   Text,
@@ -7,11 +7,11 @@ import {
   StyleSheet,
   Alert,
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
   Modal, // ★ 追加：ポップアップ表示用
-  Linking,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "../AuthContext";
@@ -21,17 +21,17 @@ import {
   SPORT_CATEGORIES,
   getSportsForCategory,
 } from "../constants/sportsCategories";
-import {
-  MINIMUM_USER_AGE,
-  SMARTBUKATSU_PRIVACY_URL,
-  SMARTBUKATSU_TERMS_URL,
-} from "../legal";
+import { MINIMUM_USER_AGE } from "../legal";
+import RegistrationConsentFields from "../components/RegistrationConsentFields";
+import { APPLE, GOOGLE, authMethodLabels, availableSocialMethods, captureSocialAuthEnabled, signInWithSocialMethod, socialAuthErrorMessage } from "../services/socialAuth";
 
 const LoginScreen = () => {
-  const { signIn, signUp, resetPassword } = useAuth();
+  const { signIn, signUp, resetPassword, setNameSuggestion } = useAuth();
   const { pendingInvitation, clearInvitation, storageError } = useTeamInvitation();
   const [isLogin, setIsLogin] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
+  const authBusy = useRef(false);
+  const socialMethods = availableSocialMethods();
 
   // 共通の入力項目
   const [email, setEmail] = useState("");
@@ -60,6 +60,7 @@ const LoginScreen = () => {
   const [resetEmail, setResetEmail] = useState("");
 
   const handleAuth = async () => {
+    if (authBusy.current) return;
     // 1. バリデーション（入力チェック）
     if (!email || !password) {
       return Alert.alert(
@@ -102,6 +103,7 @@ const LoginScreen = () => {
       }
     }
 
+    authBusy.current = true;
     setIsLoading(true);
     try {
       if (isLogin) {
@@ -138,7 +140,6 @@ const LoginScreen = () => {
         );
       }
     } catch (error) {
-      console.log("認証エラー:", error);
       let errorMsg = "エラーが発生しました。";
       if (
         error.message.includes("invalid-credential") ||
@@ -154,6 +155,22 @@ const LoginScreen = () => {
       }
       Alert.alert("エラー", errorMsg);
     } finally {
+      authBusy.current = false;
+      setIsLoading(false);
+    }
+  };
+
+  const handleSocialAuth = async method => {
+    if (authBusy.current) return;
+    authBusy.current = true;
+    setIsLoading(true);
+    try {
+      const result = await signInWithSocialMethod(method);
+      if (result?.suggestedName) setNameSuggestion(result);
+    } catch (error) {
+      Alert.alert("ログインできませんでした", socialAuthErrorMessage(error));
+    } finally {
+      authBusy.current = false;
       setIsLoading(false);
     }
   };
@@ -173,7 +190,6 @@ const LoginScreen = () => {
       setIsResetModalVisible(false);
       setResetEmail("");
     } catch (error) {
-      console.log("パスワードリセットエラー:", error);
       let errorMsg =
         "メールの送信に失敗しました。時間をおいて再度お試しください。";
       if (error.code === "auth/user-not-found") {
@@ -198,18 +214,6 @@ const LoginScreen = () => {
     setLegalAccepted(false);
   };
 
-  const openLegalPage = async (url, pageName) => {
-    try {
-      await Linking.openURL(url);
-    } catch (error) {
-      console.log(`${pageName}を開けませんでした:`, error);
-      Alert.alert(
-        "ページを開けません",
-        `${pageName}を開けませんでした。通信環境をご確認ください。`,
-      );
-    }
-  };
-
   return (
     <SafeAreaView style={styles.container}>
       <KeyboardAvoidingView
@@ -231,6 +235,36 @@ const LoginScreen = () => {
                 <TouchableOpacity onPress={() => { clearInvitation(pendingInvitation.id); setInviteCode(""); }}>
                   <Text style={[styles.label, { marginTop: 10 }]}>この招待を取り消す</Text>
                 </TouchableOpacity>
+              </View>
+            )}
+
+            {socialMethods.length > 0 && (
+              <View style={styles.socialMethods}>
+                <Text style={styles.socialHint}>{captureSocialAuthEnabled ? "ローカル検証用のモック認証" : "以前利用していた方は、以前と同じログイン方法・アカウントを選択してください。"}</Text>
+                {socialMethods.map(method => {
+                  if (captureSocialAuthEnabled) {
+                    return <TouchableOpacity key={method} accessibilityRole="button" disabled={isLoading}
+                      onPress={() => handleSocialAuth(method)} style={styles.mockAuthButton}>
+                      <Text style={styles.mockAuthLabel}>{authMethodLabels[method]}のモックで続ける</Text>
+                    </TouchableOpacity>;
+                  }
+                  if (method === APPLE && Platform.OS === "android") {
+                    return <TouchableOpacity key={method} accessibilityRole="button" accessibilityLabel="Appleで続ける"
+                      disabled={isLoading} onPress={() => handleSocialAuth(method)} style={{ opacity: isLoading ? 0.6 : 1 }}>
+                      <Image style={styles.appleButton} resizeMode="contain" source={require("../../assets/apple-continue-ja.png")} />
+                    </TouchableOpacity>;
+                  }
+                  if (method === APPLE) {
+                    const { AppleAuthenticationButton, AppleAuthenticationButtonStyle, AppleAuthenticationButtonType } = require("expo-apple-authentication");
+                    return <AppleAuthenticationButton key={method} style={styles.appleButton}
+                      buttonStyle={AppleAuthenticationButtonStyle.BLACK} buttonType={AppleAuthenticationButtonType.CONTINUE}
+                      cornerRadius={6} onPress={() => handleSocialAuth(method)} />;
+                  }
+                  const { GoogleSigninButton } = require("@react-native-google-signin/google-signin");
+                  return <GoogleSigninButton key={GOOGLE} size={GoogleSigninButton.Size.Wide} disabled={isLoading}
+                    style={styles.googleButton} onPress={() => handleSocialAuth(method)} />;
+                })}
+                <Text style={styles.socialHint}>メールアドレスで続ける</Text>
               </View>
             )}
 
@@ -432,71 +466,12 @@ const LoginScreen = () => {
             />
 
             {!isLogin && (
-              <View style={styles.consentContainer}>
-                <TouchableOpacity
-                  style={styles.consentRow}
-                  onPress={() => setEligibilityConfirmed((value) => !value)}
-                  accessibilityRole="checkbox"
-                  accessibilityState={{ checked: eligibilityConfirmed }}
-                >
-                  <View
-                    style={[
-                      styles.checkbox,
-                      eligibilityConfirmed && styles.checkboxChecked,
-                    ]}
-                  >
-                    {eligibilityConfirmed && (
-                      <Text style={styles.checkboxMark}>✓</Text>
-                    )}
-                  </View>
-                  <Text style={styles.consentText}>
-                    私は{MINIMUM_USER_AGE}
-                    歳以上です。18歳未満の場合は、保護者または所属団体責任者の同意・管理のもとで利用します。
-                  </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={styles.consentRow}
-                  onPress={() => setLegalAccepted((value) => !value)}
-                  accessibilityRole="checkbox"
-                  accessibilityState={{ checked: legalAccepted }}
-                >
-                  <View
-                    style={[
-                      styles.checkbox,
-                      legalAccepted && styles.checkboxChecked,
-                    ]}
-                  >
-                    {legalAccepted && <Text style={styles.checkboxMark}>✓</Text>}
-                  </View>
-                  <Text style={styles.consentText}>
-                    利用規約とプライバシーポリシーに同意します。
-                  </Text>
-                </TouchableOpacity>
-
-                <View style={styles.legalLinksRow}>
-                  <TouchableOpacity
-                    onPress={() =>
-                      openLegalPage(SMARTBUKATSU_TERMS_URL, "利用規約")
-                    }
-                  >
-                    <Text style={styles.legalLink}>利用規約を確認</Text>
-                  </TouchableOpacity>
-                  <Text style={styles.legalLinkSeparator}>／</Text>
-                  <TouchableOpacity
-                    onPress={() =>
-                      openLegalPage(
-                        SMARTBUKATSU_PRIVACY_URL,
-                        "プライバシーポリシー",
-                      )
-                    }
-                  >
-                    <Text style={styles.legalLink}>
-                      プライバシーポリシーを確認
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
+              <RegistrationConsentFields
+                eligibilityConfirmed={eligibilityConfirmed}
+                setEligibilityConfirmed={setEligibilityConfirmed}
+                legalAccepted={legalAccepted}
+                setLegalAccepted={setLegalAccepted}
+              />
             )}
 
             {isLoading ? (
@@ -585,6 +560,12 @@ const LoginScreen = () => {
 };
 
 const styles = StyleSheet.create({
+  socialMethods: { gap: 8, marginBottom: 12, alignItems: "center" },
+  mockAuthButton: { minHeight: 44, justifyContent: "center", paddingHorizontal: 16, borderWidth: 1, borderColor: "#b8c6bb", borderRadius: 8 },
+  mockAuthLabel: { color: "#217842", fontWeight: "bold" },
+  socialHint: { color: "#444", fontSize: 13, lineHeight: 19, textAlign: "center" },
+  appleButton: { width: 230, maxWidth: "100%", height: 44 },
+  googleButton: { width: 230, maxWidth: "100%", height: 48 },
   container: { flex: 1, backgroundColor: "#27ae60" },
   keyboardView: { flex: 1 },
   scrollContent: {
@@ -711,62 +692,6 @@ const styles = StyleSheet.create({
     color: "#fff",
     fontSize: 16,
     fontWeight: "bold",
-  },
-  consentContainer: {
-    marginTop: 2,
-    marginBottom: 4,
-    padding: 12,
-    backgroundColor: "#f7fbf8",
-    borderWidth: 1,
-    borderColor: "#d6eadc",
-    borderRadius: 10,
-  },
-  consentRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    marginBottom: 12,
-  },
-  checkbox: {
-    width: 22,
-    height: 22,
-    marginRight: 10,
-    borderWidth: 1,
-    borderColor: "#9aa5a0",
-    borderRadius: 4,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "#fff",
-  },
-  checkboxChecked: {
-    backgroundColor: "#27ae60",
-    borderColor: "#27ae60",
-  },
-  checkboxMark: {
-    color: "#fff",
-    fontWeight: "bold",
-    fontSize: 15,
-    lineHeight: 18,
-  },
-  consentText: {
-    flex: 1,
-    color: "#444",
-    fontSize: 12,
-    lineHeight: 18,
-  },
-  legalLinksRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    justifyContent: "center",
-  },
-  legalLink: {
-    color: "#1677c8",
-    fontSize: 12,
-    fontWeight: "bold",
-    textDecorationLine: "underline",
-  },
-  legalLinkSeparator: {
-    color: "#888",
-    fontSize: 12,
   },
 
   // ★ 追加：モーダル用のスタイル

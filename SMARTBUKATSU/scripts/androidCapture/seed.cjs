@@ -33,7 +33,7 @@ async function seed() {
   }
   const time = Timestamp.now(), date = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tokyo" });
   const batch = db.batch(), uids = accounts.map(([id]) => `capture-${id}`);
-  const invite = crypto.randomBytes(7).toString("hex").toUpperCase();
+  const invite = crypto.randomBytes(3).toString("hex").toUpperCase();
   batch.set(db.doc(`teams/${teamId}`), { name: "操作練習用チーム", createdBy: "capture-admin", createdAt: time,
     inviteCode: invite, grades: ["1年生", "2年生", "3年生"], positions: ["部員", "マネージャー"],
     sportCategory: "球技", sportName: "バスケットボール", channels: [{ id: "ch_1", name: "全体連絡", isReadOnly: true,

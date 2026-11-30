@@ -71,6 +71,9 @@ function fillImports(file, modules) {
   if (file === 'App.js') modules["./src/utils/memberProfiles"] ||= require("../src/utils/memberProfiles");
   modules["../utils/teamInvitation"] ||= require("../src/utils/teamInvitation");
   modules["./src/hooks/useTeamInvitation"] ||= { useTeamInvitation: () => ({ invitationReady: true, pendingInvitation: null }) };
+  modules["../services/socialAuth"] ||= { availableSocialMethods: () => [], reauthenticationMethods: () => [], hasAuthMethod: () => false };
+  modules["./utils/registrationProfile"] ||= require("../src/utils/registrationProfile");
+  modules["../utils/registrationProfile"] ||= require("../src/utils/registrationProfile");
   for (const match of fs.readFileSync(path.join(root, file), "utf8").matchAll(/from\s+["']([^"']+)["']/g)) {
     modules[match[1]] ||= { __esModule: true, default: match[1] };
   }

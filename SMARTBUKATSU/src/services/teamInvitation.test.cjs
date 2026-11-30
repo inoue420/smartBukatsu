@@ -126,6 +126,13 @@ function screenEnvironment(screen, initial = {}, services = {}, os = "android") 
     "../ads/adDiagnostics": { formatAdDiagnostics: () => "" }, "../../functions/workspaceAudience": require("../../functions/workspaceAudience"),
     "expo-clipboard": { setStringAsync: async () => true } };
   const file = `src/screens/${screen}.js`; fillImports(file, modules);
+  if (screen === "LoginScreen" || screen === "RegistrationProfileScreen") {
+    const consentModule = load("src/components/RegistrationConsentFields.js", modules);
+    modules["../components/RegistrationConsentFields"] = consentModule;
+    const createElement = h.react.default.createElement;
+    h.react.default.createElement = (type, props, ...children) => type === consentModule.default
+      ? type(props) : createElement(type, props, ...children);
+  }
   const Component = load(file, modules).default;
   h.mount(() => Component({ navigation: { canGoBack: () => false, getState: () => ({ routeNames: [] }) },
     currentUser: "Synthetic", currentUserUid: "synthetic", userProfiles: { Synthetic: { uid: "synthetic", role: services.role || "admin" } },
@@ -153,6 +160,17 @@ test("received code fills team participation without joining; failed join preser
   await tick(); s.h.render(); assert.equal(s.input("例:").props.value, "Ab12Cd"); assert.equal(s.joined.length, 0);
   await s.button("参加する").props.onPress(); s.h.render();
   assert.equal(s.joined.length, 1); assert.deepEqual(s.cleared, []); assert.equal(s.input("例:").props.value, "Ab12Cd"); s.h.unmount();
+});
+
+test("a pending invitation waits for the social profile and remains available after registration", () => {
+  const a = appHarness({ invitationReady: true, pendingInvitation: { id: "invite-1", code: "Ab12Cd" } });
+  const route = name => a.h.find(node => node.type === "Screen" && node.props.name === name);
+  a.change({ user: { uid: "social" }, activeTeamId: null, registrationProfile: { status: "required" } });
+  assert.ok(route("RegistrationProfile"));
+  assert.equal(route("TeamSelect"), undefined);
+  a.change({ registrationProfile: null });
+  assert.ok(route("TeamSelect"));
+  a.h.unmount();
 });
 
 test("signup still requires both consents; the invitation remains until verified registration completes", async () => {

@@ -36,6 +36,18 @@ test("backend rejects real project, remote hosts, and missing emulator services"
   for (const key of Object.keys(local)) assert.throws(() => guard.assertLocalBackend({ ...local, [key]: "wrong" }));
 });
 
+test("Capture readiness requires the local team-join function, not just an open port", async () => {
+  const { captureJoinReady } = require("./run.cjs");
+  const responds = (status, body) => async (url, options) => {
+    assert.equal(url, `http://127.0.0.1:${guard.CAPTURE_PORTS.functions}/${guard.CAPTURE_PROJECT}/asia-northeast1/joinTeamWithInvite`);
+    assert.equal(options.method, "POST");
+    assert.deepEqual(JSON.parse(options.body), { data: {} });
+    return { status, json: async () => body };
+  };
+  assert.equal(await captureJoinReady(responds(404)), false);
+  assert.equal(await captureJoinReady(responds(401, { error: { status: "UNAUTHENTICATED" } })), true);
+});
+
 test("capture app config never reads dotenv or retains real Firebase/Maps/AdMob values", () => {
   const source = fs.readFileSync(path.join(root, "app.config.js"), "utf8");
   let dotenvCalls = 0;
@@ -57,7 +69,23 @@ test("capture app config never reads dotenv or retains real Firebase/Maps/AdMob 
   assert.equal(config.android.package, guard.CAPTURE_PACKAGE);
   assert.equal(config.extra.projectId, guard.CAPTURE_PROJECT);
   assert.equal(config.extra.captureMode, true);
+  assert.equal(config.extra.captureSocialAuth, false);
   assert(!JSON.stringify(config).includes("live-must-not-survive"));
+});
+
+test("mock identities require the fixed local demo Auth endpoint", () => {
+  const { captureSocialIdentity } = require("../../src/config/captureSocialAuth");
+  const emulatorConfig = { host: "127.0.0.1", port: guard.CAPTURE_PORTS.auth, protocol: "http" };
+  const local = { app: { options: { projectId: guard.CAPTURE_PROJECT } }, emulatorConfig };
+  for (const method of ["google.com", "apple.com"]) {
+    const first = captureSocialIdentity(method, 0, local);
+    assert.notEqual(first.idToken, captureSocialIdentity(method, 1, local).idToken);
+    assert.equal(first.idToken, captureSocialIdentity(method, 0, local).idToken);
+  }
+  for (const invalid of [{ ...local, emulatorConfig: null }, { ...local, emulatorConfig: { ...emulatorConfig, host: "remote.invalid" } },
+    { ...local, app: { options: { projectId: "real-project" } } }]) {
+    assert.throws(() => captureSocialIdentity("google.com", 0, invalid), /Auth Emulator/);
+  }
 });
 
 test("capture push paths return before accessing notification, storage, or remote APIs", async () => {
@@ -127,6 +155,8 @@ test("capture AdProvider does not initialize consent, ads, or native network req
         adProfileResolved: true, adMinimumAgeConfirmed: true, currentMemberProfile: { role: "guardian" } }) };
       if (name === "./adAgePolicy") return require("../../src/ads/adAgePolicy");
       if (name === "./adInitializationRecovery") return require("../../src/ads/adInitializationRecovery");
+    if (name === "./interstitialPolicy") return require("../../src/ads/interstitialPolicy");
+    if (name === "../services/interstitialSettingsService") return { fetchInterstitialSettings: forbidden, saveInterstitialSettings: forbidden };
       if (name === "@react-native-community/netinfo") return { __esModule: true, default: { addEventListener: forbidden } };
       if (name === "../services/reviewPresentationGate") return { reviewPresentationGate: { acquire: forbidden } };
       if (name === "react-native") return { Platform: { OS: "android", select: (value) => value.android }, StatusBar: {} };
