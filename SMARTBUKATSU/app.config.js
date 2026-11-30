@@ -39,7 +39,12 @@ module.exports = ({ config }) => {
   const locationPermissionMessage =
     "場所検索とピン調整のために位置情報の利用を許可してください。";
   const expoPlugins = [...(appJson.expo.plugins || [])];
-  const socialAuthEnabled = !isCaptureConfig && process.env.EXPO_PUBLIC_SOCIAL_AUTH_TEST_ENABLED === "true";
+  const appVariant = process.env.APP_VARIANT || "production";
+  const isDevelopmentBuild = appVariant === "development";
+  const isProductionBuild = appVariant === "production";
+  const socialAuthEnabledByDefault = isDevelopmentBuild || isProductionBuild;
+  const socialAuthEnabled = !isCaptureConfig && (socialAuthEnabledByDefault ||
+    process.env.EXPO_PUBLIC_SOCIAL_AUTH_TEST_ENABLED === "true");
   const googleWebClientId = process.env.EXPO_PUBLIC_AUTH_GOOGLE_WEB_CLIENT_ID;
   const googleIosClientId = process.env.EXPO_PUBLIC_AUTH_GOOGLE_IOS_CLIENT_ID;
   if (socialAuthEnabled) {
@@ -50,11 +55,9 @@ module.exports = ({ config }) => {
       expoPlugins.push(["@react-native-google-signin/google-signin", { iosUrlScheme: `com.googleusercontent.apps.${clientId}` }]);
     }
   }
-  const appVariant = process.env.APP_VARIANT || "production";
-  const isDevelopmentBuild = appVariant === "development";
-  const isProductionBuild = appVariant === "production";
   const scheme = isDevelopmentBuild ? "smartbukatsu-dev" : appJson.expo.scheme;
-  const androidAppleReturnUri = socialAuthEnabled && process.env.EXPO_PUBLIC_ANDROID_APPLE_AUTH_TEST_ENABLED === "true"
+  const androidAppleReturnUri = socialAuthEnabled && (socialAuthEnabledByDefault ||
+    process.env.EXPO_PUBLIC_ANDROID_APPLE_AUTH_TEST_ENABLED === "true")
     ? `${scheme}://apple-auth` : undefined;
   const androidAdMobAppId =
     (isCaptureConfig ? ADMOB_SAMPLE_ANDROID_APP_ID : process.env.EXPO_PUBLIC_ADMOB_ANDROID_APP_ID) ||
