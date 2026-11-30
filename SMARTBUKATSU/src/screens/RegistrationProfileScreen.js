@@ -40,7 +40,7 @@ export default function RegistrationProfileScreen() {
           <Text style={styles.title}>初回登録</Text>
           {failed ? <Text>登録状況を取得できませんでした。通信状態を確認してください。</Text> : (
             <>
-              <Text style={styles.label}>表示名</Text>
+              <Text style={styles.label}>お名前(表示名)</Text>
               <TextInput style={styles.input} value={name} onChangeText={setName} editable={!existingName && !busy} />
               <RegistrationConsentFields {...{ eligibilityConfirmed, setEligibilityConfirmed, legalAccepted, setLegalAccepted }} />
             </>

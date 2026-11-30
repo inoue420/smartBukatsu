@@ -28,7 +28,8 @@ import { APPLE, GOOGLE, authMethodLabels, availableSocialMethods, captureSocialA
 const LoginScreen = () => {
   const { signIn, signUp, resetPassword, setNameSuggestion } = useAuth();
   const { pendingInvitation, clearInvitation, storageError } = useTeamInvitation();
-  const [isLogin, setIsLogin] = useState(true);
+  const [isEmailOpen, setIsEmailOpen] = useState(false);
+  const [isLogin, setIsLogin] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const authBusy = useRef(false);
   const socialMethods = availableSocialMethods();
@@ -39,7 +40,7 @@ const LoginScreen = () => {
 
   // 新規登録用の入力項目
   const [userName, setUserName] = useState("");
-  const [role, setRole] = useState("member"); // "admin" or "member"
+  const [role, setRole] = useState(null);
   const [teamName, setTeamName] = useState(""); // 管理者用
   const [sportCategory, setSportCategory] = useState("");
   const [sportName, setSportName] = useState("");
@@ -51,7 +52,7 @@ const LoginScreen = () => {
   useEffect(() => {
     if (!pendingInvitation) return;
     setInviteCode(pendingInvitation.code);
-    setRole("member");
+    setRole(null);
     setIsLogin(false);
   }, [pendingInvitation?.id]);
 
@@ -60,7 +61,7 @@ const LoginScreen = () => {
   const [resetEmail, setResetEmail] = useState("");
 
   const handleAuth = async () => {
-    if (authBusy.current) return;
+    if (authBusy.current || (!isLogin && role === null)) return;
     // 1. バリデーション（入力チェック）
     if (!email || !password) {
       return Alert.alert(
@@ -205,6 +206,7 @@ const LoginScreen = () => {
     setEmail("");
     setPassword("");
     setUserName("");
+    setRole(null);
     setTeamName("");
     setSportCategory("");
     setSportName("");
@@ -230,7 +232,7 @@ const LoginScreen = () => {
             {pendingInvitation && (
               <View style={{ marginBottom: 18 }}>
                 <Text style={styles.label}>招待コードを受け取りました：{pendingInvitation.code}</Text>
-                <Text>初めての方はこのまま部員として登録してください。アカウントをお持ちの方は「ログイン」へ進むと、チーム参加へ引き継ぎます。</Text>
+                <Text>メールで新規登録する方は「メールアドレスで続ける」を開き、「部員として参加」を選んでください。登録済みの方はログイン後にチームへ参加できます。</Text>
                 {storageError && <Text>端末へ保存できませんでした。アプリを閉じた場合は、招待リンクをもう一度押してください。</Text>}
                 <TouchableOpacity onPress={() => { clearInvitation(pendingInvitation.id); setInviteCode(""); }}>
                   <Text style={[styles.label, { marginTop: 10 }]}>この招待を取り消す</Text>
@@ -264,248 +266,281 @@ const LoginScreen = () => {
                   return <GoogleSigninButton key={GOOGLE} size={GoogleSigninButton.Size.Wide} disabled={isLoading}
                     style={styles.googleButton} onPress={() => handleSocialAuth(method)} />;
                 })}
-                <Text style={styles.socialHint}>メールアドレスで続ける</Text>
               </View>
             )}
 
-            {/* タブ切り替え */}
-            <View style={styles.tabContainer}>
-              <TouchableOpacity
-                style={[styles.tabButton, isLogin && styles.tabButtonActive]}
-                onPress={() => {
-                  setIsLogin(true);
-                  resetForm();
-                }}
-              >
-                <Text style={[styles.tabText, isLogin && styles.tabTextActive]}>
-                  ログイン
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.tabButton, !isLogin && styles.tabButtonActive]}
-                onPress={() => {
-                  setIsLogin(false);
-                  resetForm();
-                }}
-              >
-                <Text
-                  style={[styles.tabText, !isLogin && styles.tabTextActive]}
-                >
-                  新規登録
-                </Text>
-              </TouchableOpacity>
-            </View>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="メールアドレスで続ける"
+              accessibilityState={{ expanded: isEmailOpen, disabled: isLoading }}
+              disabled={isLoading}
+              onPress={() => setIsEmailOpen(open => !open)}
+              style={styles.emailToggle}
+            >
+              <Text style={styles.emailToggleText}>
+                メールアドレスで続ける {isEmailOpen ? "▴" : "▾"}
+              </Text>
+            </TouchableOpacity>
 
-            {/* ====== 新規登録のみ表示するエリア ====== */}
-            {!isLogin && (
-              <View style={styles.signupSection}>
-                <Text style={styles.label}>役割を選択</Text>
-                <View style={styles.roleToggleContainer}>
+            {isEmailOpen && (
+              <>
+                {/* タブ切り替え */}
+                <View style={styles.tabContainer}>
                   <TouchableOpacity
-                    style={[
-                      styles.roleBtn,
-                      role === "member" && styles.roleBtnActive,
-                    ]}
-                    onPress={() => setRole("member")}
+                    style={[styles.tabButton, isLogin && styles.tabButtonActive]}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: isLogin }}
+                    onPress={() => {
+                      setIsLogin(true);
+                      resetForm();
+                    }}
                   >
-                    <Text
-                      style={[
-                        styles.roleBtnText,
-                        role === "member" && { color: "#fff" },
-                      ]}
-                    >
-                      👤 部員として参加
+                    <Text style={[styles.tabText, isLogin && styles.tabTextActive]}>
+                      ログイン
                     </Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={[
-                      styles.roleBtn,
-                      role === "admin" && styles.roleBtnActive,
-                    ]}
-                    onPress={() => setRole("admin")}
+                    style={[styles.tabButton, !isLogin && styles.tabButtonActive]}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: !isLogin }}
+                    onPress={() => {
+                      setIsLogin(false);
+                      resetForm();
+                    }}
                   >
                     <Text
-                      style={[
-                        styles.roleBtnText,
-                        role === "admin" && { color: "#fff" },
-                      ]}
+                      style={[styles.tabText, !isLogin && styles.tabTextActive]}
                     >
-                      👑 管理者として作成
+                      新規登録
                     </Text>
                   </TouchableOpacity>
                 </View>
 
-                <Text style={styles.label}>お名前 (表示名)</Text>
-                <TextInput
-                  style={styles.input}
-                  placeholder="例: 山田 太郎"
-                  value={userName}
-                  onChangeText={setUserName}
-                />
-
-                {role === "admin" ? (
-                  <>
-                    <Text style={styles.label}>新しく作成するチーム名</Text>
-                    <TextInput
-                      style={styles.input}
-                      placeholder="例: ○○高校 男子バレー部"
-                      value={teamName}
-                      onChangeText={setTeamName}
-                    />
-                    <Text style={styles.label}>スポーツカテゴリ</Text>
-                    <View style={styles.choiceWrap}>
-                      {SPORT_CATEGORIES.map((category) => (
-                        <TouchableOpacity
-                          key={category.id}
+                {/* ====== 新規登録のみ表示するエリア ====== */}
+                {!isLogin && (
+                  <View style={styles.signupSection}>
+                    <Text style={styles.label}>役割を選択</Text>
+                    <View style={styles.roleToggleContainer}>
+                      <TouchableOpacity
+                        style={[
+                          styles.roleBtn,
+                          role === "member" && styles.roleBtnActive,
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: role === "member" }}
+                        onPress={() => setRole("member")}
+                      >
+                        <Text
                           style={[
-                            styles.choiceBtn,
-                            sportCategory === category.id &&
-                              styles.choiceBtnActive,
+                            styles.roleBtnText,
+                            role === "member" && { color: "#fff" },
                           ]}
-                          onPress={() => {
-                            setSportCategory(category.id);
-                            setSportName("");
-                            setCustomSportName("");
-                          }}
                         >
-                          <Text
-                            style={[
-                              styles.choiceText,
-                              sportCategory === category.id &&
-                                styles.choiceTextActive,
-                            ]}
-                          >
-                            {category.label}
-                          </Text>
-                        </TouchableOpacity>
-                      ))}
+                          👤 部員として参加
+                        </Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[
+                          styles.roleBtn,
+                          role === "admin" && styles.roleBtnActive,
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: role === "admin" }}
+                        onPress={() => setRole("admin")}
+                      >
+                        <Text
+                          style={[
+                            styles.roleBtnText,
+                            role === "admin" && { color: "#fff" },
+                          ]}
+                        >
+                          👑 管理者として作成
+                        </Text>
+                      </TouchableOpacity>
                     </View>
-                    {sportCategory && (
+
+                    {role !== null && (
                       <>
-                        <Text style={styles.label}>競技</Text>
-                        <View style={styles.choiceWrap}>
-                          {getSportsForCategory(sportCategory).map((sport) => (
-                            <TouchableOpacity
-                              key={sport}
-                              style={[
-                                styles.choiceBtn,
-                                sportName === sport && styles.choiceBtnActive,
-                              ]}
-                              onPress={() => {
-                                setSportName(sport);
-                                setCustomSportName("");
-                              }}
-                            >
-                              <Text
-                                style={[
-                                  styles.choiceText,
-                                  sportName === sport &&
-                                    styles.choiceTextActive,
-                                ]}
-                              >
-                                {sport}
-                              </Text>
-                            </TouchableOpacity>
-                          ))}
-                        </View>
+                        <Text style={styles.label}>お名前 (表示名)</Text>
+                        <TextInput
+                          style={styles.input}
+                          placeholder="例: 山田 太郎"
+                          value={userName}
+                          onChangeText={setUserName}
+                        />
+
+                        {role === "admin" ? (
+                          <>
+                            <Text style={styles.label}>新しく作成するチーム名</Text>
+                            <TextInput
+                              style={styles.input}
+                              placeholder="例: ○○高校 男子バレー部"
+                              value={teamName}
+                              onChangeText={setTeamName}
+                            />
+                            <Text style={styles.label}>スポーツカテゴリ</Text>
+                            <View style={styles.choiceWrap}>
+                              {SPORT_CATEGORIES.map((category) => (
+                                <TouchableOpacity
+                                  key={category.id}
+                                  style={[
+                                    styles.choiceBtn,
+                                    sportCategory === category.id &&
+                                      styles.choiceBtnActive,
+                                  ]}
+                                  onPress={() => {
+                                    setSportCategory(category.id);
+                                    setSportName("");
+                                    setCustomSportName("");
+                                  }}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.choiceText,
+                                      sportCategory === category.id &&
+                                        styles.choiceTextActive,
+                                    ]}
+                                  >
+                                    {category.label}
+                                  </Text>
+                                </TouchableOpacity>
+                              ))}
+                            </View>
+                            {sportCategory && (
+                              <>
+                                <Text style={styles.label}>競技</Text>
+                                <View style={styles.choiceWrap}>
+                                  {getSportsForCategory(sportCategory).map((sport) => (
+                                    <TouchableOpacity
+                                      key={sport}
+                                      style={[
+                                        styles.choiceBtn,
+                                        sportName === sport && styles.choiceBtnActive,
+                                      ]}
+                                      onPress={() => {
+                                        setSportName(sport);
+                                        setCustomSportName("");
+                                      }}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.choiceText,
+                                          sportName === sport &&
+                                            styles.choiceTextActive,
+                                        ]}
+                                      >
+                                        {sport}
+                                      </Text>
+                                    </TouchableOpacity>
+                                  ))}
+                                </View>
+                              </>
+                            )}
+                            {CUSTOM_SPORT_OPTIONS.has(sportName) && (
+                              <TextInput
+                                style={styles.input}
+                                placeholder="競技名を入力"
+                                value={customSportName}
+                                onChangeText={setCustomSportName}
+                              />
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <Text style={styles.label}>チームの招待コード</Text>
+                            <TextInput
+                              style={styles.input}
+                              placeholder="例: aB3xY7（大文字・小文字を区別）"
+                              value={inviteCode}
+                              onChangeText={setInviteCode}
+                              autoCapitalize="none"
+                              autoCorrect={false}
+                            />
+                          </>
+                        )}
                       </>
                     )}
-                    {CUSTOM_SPORT_OPTIONS.has(sportName) && (
-                      <TextInput
-                        style={styles.input}
-                        placeholder="競技名を入力"
-                        value={customSportName}
-                        onChangeText={setCustomSportName}
-                      />
-                    )}
-                  </>
-                ) : (
+                  </View>
+                )}
+
+                {/* ====== 共通エリア (ログイン / 新規登録) ====== */}
+                {(isLogin || role !== null) && (
                   <>
-                    <Text style={styles.label}>チームの招待コード</Text>
+                    <Text style={styles.label}>メールアドレス</Text>
                     <TextInput
                       style={styles.input}
-                      placeholder="例: aB3xY7（大文字・小文字を区別）"
-                      value={inviteCode}
-                      onChangeText={setInviteCode}
+                      placeholder="email@example.com"
+                      value={email}
+                      onChangeText={setEmail}
+                      keyboardType="email-address"
                       autoCapitalize="none"
                       autoCorrect={false}
+                      autoComplete={isLogin ? "username" : "email"}
+                      textContentType={isLogin ? "username" : "emailAddress"}
+                      importantForAutofill="yes"
                     />
+
+                    <Text style={styles.label}>
+                      パスワード {!isLogin && "(6文字以上)"}
+                    </Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="パスワード"
+                      value={password}
+                      onChangeText={setPassword}
+                      secureTextEntry
+                      autoComplete={isLogin ? "current-password" : "new-password"}
+                      textContentType={isLogin ? "password" : "newPassword"}
+                      passwordRules={isLogin ? undefined : "minlength: 6;"}
+                      importantForAutofill="yes"
+                    />
+
+                    {!isLogin && (
+                      <RegistrationConsentFields
+                        eligibilityConfirmed={eligibilityConfirmed}
+                        setEligibilityConfirmed={setEligibilityConfirmed}
+                        legalAccepted={legalAccepted}
+                        setLegalAccepted={setLegalAccepted}
+                      />
+                    )}
+
+                    {!isLoading && (
+                      <TouchableOpacity
+                        style={styles.submitButton}
+                        onPress={handleAuth}
+                      >
+                        <Text style={styles.submitButtonText}>
+                          {isLogin ? "ログイン" : "登録して始める"}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+
+                    {/* ★ 追加：パスワードを忘れた場合のリンク（ログイン時のみ表示） */}
+                    {isLogin && !isLoading && (
+                      <TouchableOpacity
+                        style={{ marginTop: 20, alignItems: "center" }}
+                        onPress={() => {
+                          setResetEmail(email); // 入力途中のメールアドレスがあれば引き継ぐ
+                          setIsResetModalVisible(true);
+                        }}
+                      >
+                        <Text
+                          style={{ color: "#27ae60", fontWeight: "bold", fontSize: 13 }}
+                        >
+                          パスワードを忘れた方はこちら
+                        </Text>
+                      </TouchableOpacity>
+                    )}
                   </>
                 )}
-              </View>
+              </>
             )}
-
-            {/* ====== 共通エリア (ログイン / 新規登録) ====== */}
-            <Text style={styles.label}>メールアドレス</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="email@example.com"
-              value={email}
-              onChangeText={setEmail}
-              keyboardType="email-address"
-              autoCapitalize="none"
-              autoCorrect={false}
-              autoComplete={isLogin ? "username" : "email"}
-              textContentType={isLogin ? "username" : "emailAddress"}
-              importantForAutofill="yes"
-            />
-
-            <Text style={styles.label}>
-              パスワード {!isLogin && "(6文字以上)"}
-            </Text>
-            <TextInput
-              style={styles.input}
-              placeholder="パスワード"
-              value={password}
-              onChangeText={setPassword}
-              secureTextEntry
-              autoComplete={isLogin ? "current-password" : "new-password"}
-              textContentType={isLogin ? "password" : "newPassword"}
-              passwordRules={isLogin ? undefined : "minlength: 6;"}
-              importantForAutofill="yes"
-            />
-
-            {!isLogin && (
-              <RegistrationConsentFields
-                eligibilityConfirmed={eligibilityConfirmed}
-                setEligibilityConfirmed={setEligibilityConfirmed}
-                legalAccepted={legalAccepted}
-                setLegalAccepted={setLegalAccepted}
-              />
-            )}
-
-            {isLoading ? (
+            {isLoading && (
               <ActivityIndicator
                 size="large"
                 color="#27ae60"
                 style={{ marginTop: 20 }}
               />
-            ) : (
-              <TouchableOpacity
-                style={styles.submitButton}
-                onPress={handleAuth}
-              >
-                <Text style={styles.submitButtonText}>
-                  {isLogin ? "ログイン" : "登録して始める"}
-                </Text>
-              </TouchableOpacity>
-            )}
-
-            {/* ★ 追加：パスワードを忘れた場合のリンク（ログイン時のみ表示） */}
-            {isLogin && !isLoading && (
-              <TouchableOpacity
-                style={{ marginTop: 20, alignItems: "center" }}
-                onPress={() => {
-                  setResetEmail(email); // 入力途中のメールアドレスがあれば引き継ぐ
-                  setIsResetModalVisible(true);
-                }}
-              >
-                <Text
-                  style={{ color: "#27ae60", fontWeight: "bold", fontSize: 13 }}
-                >
-                  パスワードを忘れた方はこちら
-                </Text>
-              </TouchableOpacity>
             )}
           </View>
         </ScrollView>
@@ -564,6 +599,8 @@ const styles = StyleSheet.create({
   mockAuthButton: { minHeight: 44, justifyContent: "center", paddingHorizontal: 16, borderWidth: 1, borderColor: "#b8c6bb", borderRadius: 8 },
   mockAuthLabel: { color: "#217842", fontWeight: "bold" },
   socialHint: { color: "#444", fontSize: 13, lineHeight: 19, textAlign: "center" },
+  emailToggle: { minHeight: 44, justifyContent: "center", alignItems: "center", marginBottom: 12, borderWidth: 1, borderColor: "#b8c6bb", borderRadius: 8 },
+  emailToggleText: { color: "#217842", fontWeight: "bold" },
   appleButton: { width: 230, maxWidth: "100%", height: 44 },
   googleButton: { width: 230, maxWidth: "100%", height: 48 },
   container: { flex: 1, backgroundColor: "#27ae60" },

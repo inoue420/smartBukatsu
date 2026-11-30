@@ -125,6 +125,13 @@ function screenEnvironment(screen, initial = {}, services = {}, os = "android") 
     "../ads/AdManager": { useAds: () => ({ diagnostics: {} }) }, "../ads/adSettings": require("../ads/adSettings"), "../services/firestoreSubscription": {},
     "../ads/adDiagnostics": { formatAdDiagnostics: () => "" }, "../../functions/workspaceAudience": require("../../functions/workspaceAudience"),
     "expo-clipboard": { setStringAsync: async () => true } };
+  if (services.socialMethods) {
+    modules["../services/socialAuth"] = {
+      availableSocialMethods: () => services.socialMethods,
+      captureSocialAuthEnabled: true,
+      authMethodLabels: { "google.com": "Google", "apple.com": "Apple" },
+    };
+  }
   const file = `src/screens/${screen}.js`; fillImports(file, modules);
   if (screen === "LoginScreen" || screen === "RegistrationProfileScreen") {
     const consentModule = load("src/components/RegistrationConsentFields.js", modules);
@@ -137,22 +144,73 @@ function screenEnvironment(screen, initial = {}, services = {}, os = "android") 
   h.mount(() => Component({ navigation: { canGoBack: () => false, getState: () => ({ routeNames: [] }) },
     currentUser: "Synthetic", currentUserUid: "synthetic", userProfiles: { Synthetic: { uid: "synthetic", role: services.role || "admin" } },
     grades: [], positions: [], clubMembers: [], alertThresholds: {} }));
-  return { h, alerts, cleared, joined, navigations, shares,
+  const button = label => h.find(n => n.type === "TouchableOpacity" && h.text(n).includes(label));
+  return { h, alerts, cleared, joined, navigations, shares, button,
     input: placeholder => h.find(n => n.type === "TextInput" && n.props.placeholder?.startsWith(placeholder)),
-    button: label => h.find(n => n.type === "TouchableOpacity" && h.text(n).includes(label)),
+    press(label) { button(label).props.onPress(); h.render(); },
     changeInvite(value) { invitation = { ...invitation, ...value }; h.update(); },
     changeAuth(value) { auth = { ...auth, ...value }; h.update(); } };
 }
 
-for (const os of ["android", "ios"]) test(`${os}: invitation selects member signup; login tab retains code; no automatic authentication`, async () => {
-  let signIns = 0; const s = screenEnvironment("LoginScreen", {}, { signIn: () => signIns++ }, os);
-  assert.equal(s.input("例: aB3xY7").props.value, "Ab12Cd");
-  assert.match(s.h.text(s.h.render()), /部員として参加/); assert.equal(signIns, 0);
-  s.button("ログイン").props.onPress(); s.h.render();
+for (const os of ["android", "ios"]) test(`${os}: email signup stays collapsed and requires an explicit role`, () => {
+  const s = screenEnvironment("LoginScreen", { pendingInvitation: null }, { socialMethods: ["google.com", "apple.com"] }, os);
+  assert.ok(s.button("Googleのモックで続ける"));
+  assert.ok(s.button("Appleのモックで続ける"));
+  assert.equal(s.button("メールアドレスで続ける").props.accessibilityState.expanded, false);
+  assert.equal(s.button("新規登録"), undefined);
+  assert.equal(s.input("email@example.com"), undefined);
+
+  s.press("メールアドレスで続ける");
+  assert.equal(s.button("新規登録").props.accessibilityState.selected, true);
+  assert.equal(s.button("部員として参加").props.accessibilityState.selected, false);
+  assert.equal(s.button("管理者として作成").props.accessibilityState.selected, false);
+  assert.equal(s.input("例: 山田"), undefined);
+  assert.equal(s.input("email@example.com"), undefined);
+  assert.equal(s.button("登録して始める"), undefined);
+
+  s.press("管理者として作成");
+  assert.ok(s.input("例: ○○高校"));
+  assert.ok(s.input("email@example.com"));
+  assert.ok(s.button("登録して始める"));
   assert.equal(s.input("例: aB3xY7"), undefined);
-  s.button("新規登録").props.onPress(); s.h.render();
+
+  s.press("部員として参加");
+  assert.ok(s.input("例: aB3xY7"));
+  assert.equal(s.input("例: ○○高校"), undefined);
+  s.press("メールアドレスで続ける");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  assert.ok(s.button("Googleのモックで続ける"));
+  s.press("メールアドレスで続ける");
+  assert.ok(s.input("例: aB3xY7"));
+  s.h.unmount();
+});
+
+for (const os of ["android", "ios"]) test(`${os}: member signup retains the invitation code across tab changes`, () => {
+  let signIns = 0; const s = screenEnvironment("LoginScreen", {}, { signIn: () => signIns++ }, os);
+  assert.equal(s.button("部員として参加"), undefined);
+  s.press("メールアドレスで続ける");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  s.press("部員として参加");
   assert.equal(s.input("例: aB3xY7").props.value, "Ab12Cd");
-  s.button("この招待を取り消す").props.onPress(); assert.deepEqual(s.cleared, ["invite-1"]); s.h.unmount();
+  s.press("ログイン");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  assert.ok(s.input("email@example.com"));
+  assert.ok(s.button("パスワードを忘れた方はこちら"));
+  assert.equal(signIns, 0);
+
+  s.press("新規登録");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  s.press("部員として参加");
+  assert.equal(s.input("例: aB3xY7").props.value, "Ab12Cd");
+  s.press("この招待を取り消す");
+  assert.deepEqual(s.cleared, ["invite-1"]);
+  s.h.unmount();
+});
+
+test("the first registration profile labels the name field お名前(表示名)", () => {
+  const s = screenEnvironment("RegistrationProfileScreen");
+  assert.ok(s.h.find(node => node.type === "Text" && s.h.text(node) === "お名前(表示名)"));
+  s.h.unmount();
 });
 
 test("received code fills team participation without joining; failed join preserves invitation", async () => {
@@ -175,6 +233,8 @@ test("a pending invitation waits for the social profile and remains available af
 
 test("signup still requires both consents; the invitation remains until verified registration completes", async () => {
   const signups = [], s = screenEnvironment("LoginScreen", {}, { signUp: async (...args) => signups.push(args) });
+  s.press("メールアドレスで続ける");
+  s.press("部員として参加");
   for (const [placeholder, value] of [["例: 山田", "Synthetic"], ["email@example.com", "synthetic@example.invalid"], ["パスワード", "synthetic-password"]]) {
     s.input(placeholder).props.onChangeText(value); s.h.render();
   }
@@ -191,6 +251,8 @@ test("signup still requires both consents; the invitation remains until verified
 
 test("a failed signup retains the received code for a retry", async () => {
   const s = screenEnvironment("LoginScreen", {}, { signUp: async () => { throw new Error("synthetic signup failure"); } });
+  s.press("メールアドレスで続ける");
+  s.press("部員として参加");
   for (const [placeholder, value] of [["例: 山田", "Synthetic"], ["email@example.com", "synthetic@example.invalid"], ["パスワード", "synthetic-password"]]) {
     s.input(placeholder).props.onChangeText(value); s.h.render();
   }
