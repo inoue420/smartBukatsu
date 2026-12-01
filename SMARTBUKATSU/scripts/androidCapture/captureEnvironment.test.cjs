@@ -36,28 +36,87 @@ test("backend rejects real project, remote hosts, and missing emulator services"
   for (const key of Object.keys(local)) assert.throws(() => guard.assertLocalBackend({ ...local, [key]: "wrong" }));
 });
 
-test("capture app config never reads dotenv or retains real Firebase/Maps/AdMob values", () => {
+test("Capture readiness requires the local team-join function, not just an open port", async () => {
+  const { captureJoinReady } = require("./run.cjs");
+  const responds = (status, body) => async (url, options) => {
+    assert.equal(url, `http://127.0.0.1:${guard.CAPTURE_PORTS.functions}/${guard.CAPTURE_PROJECT}/asia-northeast1/joinTeamWithInvite`);
+    assert.equal(options.method, "POST");
+    assert.deepEqual(JSON.parse(options.body), { data: {} });
+    return { status, json: async () => body };
+  };
+  assert.equal(await captureJoinReady(responds(404)), false);
+  assert.equal(await captureJoinReady(responds(401, { error: { status: "UNAUTHENTICATED" } })), true);
+});
+
+function resolveAppConfig(environment, loadDotenv) {
   const source = fs.readFileSync(path.join(root, "app.config.js"), "utf8");
-  let dotenvCalls = 0;
   const module = { exports: {} };
-  const environment = { ...env(), EXPO_PUBLIC_FIREBASE_PROJECT_ID: "live-must-not-survive",
-    EXPO_PUBLIC_GOOGLE_MAPS_API_KEY: "live-must-not-survive", EXPO_PUBLIC_ADMOB_ANDROID_APP_ID: "live-must-not-survive" };
   const appJson = JSON.parse(fs.readFileSync(path.join(root, "app.json")));
   vm.runInNewContext(source, { module, process: { env: environment }, __dirname: root, require(name) {
     if (name === "path") return path;
-    if (name === "dotenv-flow") return { config() { dotenvCalls++; throw new Error("dotenv accessed"); } };
-    if (name === "dotenv-expand") return { expand() { throw new Error("dotenv accessed"); } };
+    if (name === "dotenv-flow") return { config: loadDotenv };
+    if (name === "dotenv-expand") return { expand: value => value };
     if (name === "./app.json") return appJson;
     if (name === "./src/config/captureEnvironment") return guard;
     if (name === "./scripts/patchAdMobAgeTreatment.cjs") return require("../patchAdMobAgeTreatment.cjs");
     throw new Error(`Unexpected module ${name}`);
   } });
-  const config = module.exports({ config: {} });
-  assert.equal(dotenvCalls, 0);
+  return module.exports({ config: {} });
+}
+
+test("capture app config never reads dotenv or retains real Firebase/Maps/AdMob values", () => {
+  const environment = { ...env(), EXPO_PUBLIC_FIREBASE_PROJECT_ID: "live-must-not-survive",
+    EXPO_PUBLIC_GOOGLE_MAPS_API_KEY: "live-must-not-survive", EXPO_PUBLIC_ADMOB_ANDROID_APP_ID: "live-must-not-survive",
+    EXPO_PUBLIC_SOCIAL_AUTH_TEST_ENABLED: "true", EXPO_PUBLIC_ANDROID_APPLE_AUTH_TEST_ENABLED: "true" };
+  const config = resolveAppConfig(environment, () => { throw new Error("dotenv accessed"); });
   assert.equal(config.android.package, guard.CAPTURE_PACKAGE);
   assert.equal(config.extra.projectId, guard.CAPTURE_PROJECT);
   assert.equal(config.extra.captureMode, true);
+  assert.equal(config.extra.captureSocialAuth, false);
+  assert.equal(config.extra.socialAuth.enabled, false);
+  assert.equal(config.extra.socialAuth.androidAppleReturnUri, undefined);
+  assert.notEqual(config.ios.usesAppleSignIn, true);
   assert(!JSON.stringify(config).includes("live-must-not-survive"));
+});
+
+test("development and production activate Apple and Google configuration without test flags", () => {
+  for (const [variant, scheme] of [["development", "smartbukatsu-dev"], ["production", "smartbukatsu"]]) {
+    const config = resolveAppConfig({ APP_VARIANT: variant, EXPO_PUBLIC_ADMOB_USE_TEST_ADS: "true",
+      EXPO_PUBLIC_ADMOB_ANDROID_APP_ID: "synthetic-admob-android", EXPO_PUBLIC_ADMOB_IOS_APP_ID: "synthetic-admob-ios",
+      EXPO_PUBLIC_AUTH_GOOGLE_WEB_CLIENT_ID: "synthetic-web.apps.googleusercontent.com",
+      EXPO_PUBLIC_AUTH_GOOGLE_IOS_CLIENT_ID: "synthetic-ios.apps.googleusercontent.com" }, () => ({}));
+    assert.equal(config.extra.socialAuth.enabled, true);
+    assert.equal(config.extra.socialAuth.androidAppleReturnUri, `${scheme}://apple-auth`);
+    assert.equal(config.ios.usesAppleSignIn, true);
+    assert.equal(config.plugins.includes("expo-apple-authentication"), true);
+    const googlePlugin = config.plugins.find(plugin => Array.isArray(plugin) && plugin[0] === "@react-native-google-signin/google-signin");
+    assert.equal(googlePlugin[1].iosUrlScheme, "com.googleusercontent.apps.synthetic-ios");
+  }
+});
+
+test("preview keeps its explicit opt-in for social auth", () => {
+  const preview = { APP_VARIANT: "preview" };
+  const off = resolveAppConfig(preview, () => ({}));
+  assert.equal(off.extra.socialAuth.enabled, false);
+  const on = resolveAppConfig({ ...preview, EXPO_PUBLIC_SOCIAL_AUTH_TEST_ENABLED: "true",
+    EXPO_PUBLIC_ANDROID_APPLE_AUTH_TEST_ENABLED: "true" }, () => ({}));
+  assert.equal(on.extra.socialAuth.enabled, true);
+  assert.equal(on.extra.socialAuth.androidAppleReturnUri, "smartbukatsu://apple-auth");
+});
+
+test("mock identities require the fixed local demo Auth endpoint", () => {
+  const { captureSocialIdentity } = require("../../src/config/captureSocialAuth");
+  const emulatorConfig = { host: "127.0.0.1", port: guard.CAPTURE_PORTS.auth, protocol: "http" };
+  const local = { app: { options: { projectId: guard.CAPTURE_PROJECT } }, emulatorConfig };
+  for (const method of ["google.com", "apple.com"]) {
+    const first = captureSocialIdentity(method, 0, local);
+    assert.notEqual(first.idToken, captureSocialIdentity(method, 1, local).idToken);
+    assert.equal(first.idToken, captureSocialIdentity(method, 0, local).idToken);
+  }
+  for (const invalid of [{ ...local, emulatorConfig: null }, { ...local, emulatorConfig: { ...emulatorConfig, host: "remote.invalid" } },
+    { ...local, app: { options: { projectId: "real-project" } } }]) {
+    assert.throws(() => captureSocialIdentity("google.com", 0, invalid), /Auth Emulator/);
+  }
 });
 
 test("capture push paths return before accessing notification, storage, or remote APIs", async () => {
@@ -127,6 +186,8 @@ test("capture AdProvider does not initialize consent, ads, or native network req
         adProfileResolved: true, adMinimumAgeConfirmed: true, currentMemberProfile: { role: "guardian" } }) };
       if (name === "./adAgePolicy") return require("../../src/ads/adAgePolicy");
       if (name === "./adInitializationRecovery") return require("../../src/ads/adInitializationRecovery");
+    if (name === "./interstitialPolicy") return require("../../src/ads/interstitialPolicy");
+    if (name === "../services/interstitialSettingsService") return { fetchInterstitialSettings: forbidden, saveInterstitialSettings: forbidden };
       if (name === "@react-native-community/netinfo") return { __esModule: true, default: { addEventListener: forbidden } };
       if (name === "../services/reviewPresentationGate") return { reviewPresentationGate: { acquire: forbidden } };
       if (name === "react-native") return { Platform: { OS: "android", select: (value) => value.android }, StatusBar: {} };

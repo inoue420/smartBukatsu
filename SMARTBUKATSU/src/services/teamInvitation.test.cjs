@@ -34,6 +34,7 @@ test("share text contains both actionable links, fallback code and registration 
   assert.equal(urls.length, 2); urls.forEach(url => assert.equal(parseInvitationUrl(url), "Ab12Cd"));
   assert.match(message, /①.*インストール/); assert.match(message, /②.*戻って/);
   assert.match(message, /確認メール/); assert.match(message, /招待コード：Ab12Cd/);
+  assert.match(message, /Google・Apple・メール/);
   assert.throws(() => invitationMessage("Synthetic", "読み込み中..."));
 });
 
@@ -68,6 +69,38 @@ test("Play invitation is consumed once and never resurrects after a completed jo
   const next = environment({ readReferrer }, [...first.saved]); await next.manager.initialize();
   assert.equal(calls, 1); assert.equal(next.manager.getSnapshot().pendingInvitation, null);
   first.manager.dispose(); next.manager.dispose();
+});
+
+test("opening the same invitation again keeps the identity used by an in-progress signup", async () => {
+  const first = environment();
+  await first.manager.initialize();
+  first.receive(`${INVITE_PAGE}?code=Ab12Cd`);
+  const original = first.manager.getSnapshot().pendingInvitation;
+  first.receive("smartbukatsu://invite?code=Ab12Cd");
+  assert.deepEqual(first.manager.getSnapshot().pendingInvitation, original);
+  assert.deepEqual(first.manager.completeInvitation(original.id, "Ax99Cd"), original);
+  assert.equal(first.manager.completeInvitation(original.id, "Ab12Cd"), null);
+  await first.manager.flush();
+  assert.equal(first.saved.has(PENDING_KEY), false);
+  first.manager.dispose();
+});
+
+test("Play retains the opportunity to restore an invite if the initial save fails", async () => {
+  const readReferrer = async () => "invite_code=Ab12Cd";
+  const first = environment({ readReferrer });
+  first.storage.setItem = async () => { throw new Error("storage unavailable"); };
+  await first.manager.initialize();
+  await first.manager.flush();
+  assert.equal(first.manager.getSnapshot().pendingInvitation.code, "Ab12Cd");
+  assert.equal(first.saved.has(REFERRER_KEY), false);
+  first.manager.dispose();
+
+  const next = environment({ readReferrer }, [...first.saved]);
+  await next.manager.initialize();
+  await next.manager.flush();
+  assert.equal(next.manager.getSnapshot().pendingInvitation.code, "Ab12Cd");
+  assert.equal(next.saved.get(REFERRER_KEY), "1");
+  next.manager.dispose();
 });
 
 test("failed or timed out Play lookup leaves normal login available and can retry next launch", async () => {
@@ -113,7 +146,13 @@ function screenEnvironment(screen, initial = {}, services = {}, os = "android") 
   const modules = { react: h.react, "react-native": native, "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
     "@react-navigation/native": { useFocusEffect: fn => h.react.useEffect(fn, [fn]) },
     "../AuthContext": { useAuth: () => ({ ...auth, signIn: services.signIn || idle, signUp: services.signUp || idle }) },
-    "../hooks/useTeamInvitation": { useTeamInvitation: () => ({ ...invitation, clearInvitation }) },
+    "../hooks/useTeamInvitation": {
+      useTeamInvitation: () => ({ ...invitation, clearInvitation }),
+      completeTeamInvitation(id, code) {
+        if (invitation.pendingInvitation?.id === id && invitation.pendingInvitation?.code === code) clearInvitation(id);
+        return invitation.pendingInvitation;
+      },
+    },
     "../NotificationContext": { useNotifications: () => ({ unreadByTeam: {} }) },
     "../firebase": { auth: { currentUser: { uid: "synthetic" } }, db: "synthetic" },
     "firebase/firestore": { doc: (_db, _collection, id) => id,
@@ -125,27 +164,108 @@ function screenEnvironment(screen, initial = {}, services = {}, os = "android") 
     "../ads/AdManager": { useAds: () => ({ diagnostics: {} }) }, "../ads/adSettings": require("../ads/adSettings"), "../services/firestoreSubscription": {},
     "../ads/adDiagnostics": { formatAdDiagnostics: () => "" }, "../../functions/workspaceAudience": require("../../functions/workspaceAudience"),
     "expo-clipboard": { setStringAsync: async () => true } };
+  if (services.socialMethods) {
+    modules["../services/socialAuth"] = {
+      availableSocialMethods: () => services.socialMethods,
+      captureSocialAuthEnabled: true,
+      authMethodLabels: { "google.com": "Google", "apple.com": "Apple" },
+      signInWithSocialMethod: services.signInWithSocialMethod || idle,
+    };
+  }
   const file = `src/screens/${screen}.js`; fillImports(file, modules);
+  if (screen === "LoginScreen" || screen === "RegistrationProfileScreen") {
+    const consentModule = load("src/components/RegistrationConsentFields.js", modules);
+    modules["../components/RegistrationConsentFields"] = consentModule;
+    const createElement = h.react.default.createElement;
+    h.react.default.createElement = (type, props, ...children) => type === consentModule.default
+      ? type(props) : createElement(type, props, ...children);
+  }
   const Component = load(file, modules).default;
   h.mount(() => Component({ navigation: { canGoBack: () => false, getState: () => ({ routeNames: [] }) },
     currentUser: "Synthetic", currentUserUid: "synthetic", userProfiles: { Synthetic: { uid: "synthetic", role: services.role || "admin" } },
     grades: [], positions: [], clubMembers: [], alertThresholds: {} }));
-  return { h, alerts, cleared, joined, navigations, shares,
+  const button = label => h.find(n => n.type === "TouchableOpacity" && h.text(n).includes(label));
+  return { h, alerts, cleared, joined, navigations, shares, button,
     input: placeholder => h.find(n => n.type === "TextInput" && n.props.placeholder?.startsWith(placeholder)),
-    button: label => h.find(n => n.type === "TouchableOpacity" && h.text(n).includes(label)),
+    press(label) { button(label).props.onPress(); h.render(); },
     changeInvite(value) { invitation = { ...invitation, ...value }; h.update(); },
     changeAuth(value) { auth = { ...auth, ...value }; h.update(); } };
 }
 
-for (const os of ["android", "ios"]) test(`${os}: invitation selects member signup; login tab retains code; no automatic authentication`, async () => {
-  let signIns = 0; const s = screenEnvironment("LoginScreen", {}, { signIn: () => signIns++ }, os);
-  assert.equal(s.input("例: aB3xY7").props.value, "Ab12Cd");
-  assert.match(s.h.text(s.h.render()), /部員として参加/); assert.equal(signIns, 0);
-  s.button("ログイン").props.onPress(); s.h.render();
+for (const os of ["android", "ios"]) test(`${os}: email signup stays collapsed and requires an explicit role`, () => {
+  const s = screenEnvironment("LoginScreen", { pendingInvitation: null }, { socialMethods: ["google.com", "apple.com"] }, os);
+  assert.ok(s.button("Googleのモックで続ける"));
+  assert.ok(s.button("Appleのモックで続ける"));
+  assert.equal(s.button("メールアドレスで続ける").props.accessibilityState.expanded, false);
+  assert.equal(s.button("新規登録"), undefined);
+  assert.equal(s.input("email@example.com"), undefined);
+
+  s.press("メールアドレスで続ける");
+  assert.equal(s.button("新規登録").props.accessibilityState.selected, true);
+  assert.equal(s.button("部員として参加").props.accessibilityState.selected, false);
+  assert.equal(s.button("管理者として作成").props.accessibilityState.selected, false);
+  assert.equal(s.input("例: 山田"), undefined);
+  assert.equal(s.input("email@example.com"), undefined);
+  assert.equal(s.button("登録して始める"), undefined);
+
+  s.press("管理者として作成");
+  assert.ok(s.input("例: ○○高校"));
+  assert.ok(s.input("email@example.com"));
+  assert.ok(s.button("登録して始める"));
   assert.equal(s.input("例: aB3xY7"), undefined);
-  s.button("新規登録").props.onPress(); s.h.render();
+
+  s.press("部員として参加");
+  assert.ok(s.input("例: aB3xY7"));
+  assert.equal(s.input("例: ○○高校"), undefined);
+  s.press("メールアドレスで続ける");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  assert.ok(s.button("Googleのモックで続ける"));
+  s.press("メールアドレスで続ける");
+  assert.ok(s.input("例: aB3xY7"));
+  s.h.unmount();
+});
+
+for (const os of ["android", "ios"]) test(`${os}: member signup retains the invitation code across tab changes`, () => {
+  let signIns = 0; const s = screenEnvironment("LoginScreen", {}, { signIn: () => signIns++ }, os);
+  assert.equal(s.button("部員として参加"), undefined);
+  s.press("メールアドレスで続ける");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  s.press("部員として参加");
   assert.equal(s.input("例: aB3xY7").props.value, "Ab12Cd");
-  s.button("この招待を取り消す").props.onPress(); assert.deepEqual(s.cleared, ["invite-1"]); s.h.unmount();
+  s.press("ログイン");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  assert.ok(s.input("email@example.com"));
+  assert.ok(s.button("パスワードを忘れた方はこちら"));
+  assert.equal(signIns, 0);
+
+  s.press("新規登録");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  s.press("部員として参加");
+  assert.equal(s.input("例: aB3xY7").props.value, "Ab12Cd");
+  s.press("この招待を取り消す");
+  assert.deepEqual(s.cleared, ["invite-1"]);
+  s.h.unmount();
+});
+
+test("receiving a link during email login keeps the user's chosen tab", () => {
+  const s = screenEnvironment("LoginScreen", { pendingInvitation: null });
+  s.press("メールアドレスで続ける");
+  s.press("ログイン");
+  s.input("email@example.com").props.onChangeText("synthetic@example.invalid"); s.h.render();
+  s.changeInvite({ pendingInvitation: { id: "invite-2", code: "Xy98Za" } });
+  assert.equal(s.button("ログイン").props.accessibilityState.selected, true);
+  assert.equal(s.input("email@example.com").props.value, "synthetic@example.invalid");
+  s.press("新規登録");
+  assert.equal(s.input("例: aB3xY7"), undefined);
+  s.press("部員として参加");
+  assert.equal(s.input("例: aB3xY7").props.value, "Xy98Za");
+  s.h.unmount();
+});
+
+test("the first registration profile labels the name field お名前(表示名)", () => {
+  const s = screenEnvironment("RegistrationProfileScreen");
+  assert.ok(s.h.find(node => node.type === "Text" && s.h.text(node) === "お名前(表示名)"));
+  s.h.unmount();
 });
 
 test("received code fills team participation without joining; failed join preserves invitation", async () => {
@@ -155,8 +275,49 @@ test("received code fills team participation without joining; failed join preser
   assert.equal(s.joined.length, 1); assert.deepEqual(s.cleared, []); assert.equal(s.input("例:").props.value, "Ab12Cd"); s.h.unmount();
 });
 
+for (const [os, method, label] of [
+  ["android", "google.com", "Google"], ["android", "apple.com", "Apple"],
+  ["ios", "google.com", "Google"], ["ios", "apple.com", "Apple"],
+]) test(`${os}: ${label} signup keeps its received invitation through consent and participation`, async () => {
+  const source = environment(os === "android" ? { readReferrer: async () => "invite_code=Ab12Cd" }
+    : { getInitialURL: async () => `${INVITE_PAGE}?code=Ab12Cd` });
+  await source.manager.initialize();
+  const invitation = source.manager.getSnapshot();
+  const methods = [];
+  const login = screenEnvironment("LoginScreen", invitation, {
+    socialMethods: [method], signInWithSocialMethod: async value => { methods.push(value); },
+  }, os);
+  await login.button(`${label}のモックで続ける`).props.onPress();
+  assert.deepEqual(methods, [method]);
+  login.h.unmount();
+
+  const user = { uid: "social", providerData: [{ providerId: method }] };
+  const a = appHarness(invitation);
+  const route = name => a.h.find(node => node.type === "Screen" && node.props.name === name);
+  a.change({ user, activeTeamId: null, registrationProfile: { status: "required" } });
+  assert.ok(route("RegistrationProfile"));
+  assert.equal(route("TeamSelect"), undefined);
+  const profile = screenEnvironment("RegistrationProfileScreen", invitation, { auth: { user } }, os);
+  assert.match(profile.h.text(profile.h.render()), /Ab12Cd.*チーム参加画面に引き継がれます/);
+  profile.h.unmount();
+
+  a.change({ registrationProfile: null });
+  assert.ok(route("TeamSelect"));
+  const team = screenEnvironment("TeamSelectScreen", invitation, {}, os);
+  await tick(); team.h.render();
+  assert.equal(team.input("例:").props.value, "Ab12Cd");
+  assert.deepEqual(team.joined, []);
+  await team.button("参加する").props.onPress();
+  assert.equal(team.joined[0][0], "Ab12Cd");
+  assert.deepEqual(team.cleared, [invitation.pendingInvitation.id]);
+  team.h.unmount(); a.h.unmount();
+  await source.manager.flush(); source.manager.dispose();
+});
+
 test("signup still requires both consents; the invitation remains until verified registration completes", async () => {
   const signups = [], s = screenEnvironment("LoginScreen", {}, { signUp: async (...args) => signups.push(args) });
+  s.press("メールアドレスで続ける");
+  s.press("部員として参加");
   for (const [placeholder, value] of [["例: 山田", "Synthetic"], ["email@example.com", "synthetic@example.invalid"], ["パスワード", "synthetic-password"]]) {
     s.input(placeholder).props.onChangeText(value); s.h.render();
   }
@@ -168,11 +329,17 @@ test("signup still requires both consents; the invitation remains until verified
   assert.equal(signups.length, 1); assert.equal(signups[0][2].inviteCode, "Ab12Cd"); assert.equal(signups[0][2].role, "member");
   assert.equal(signups[0][2].legalConsent.termsAccepted, true); assert.deepEqual(s.cleared, []);
   assert.equal(signups[0][2].invitationId, "invite-1");
+  s.input("例: aB3xY7").props.onChangeText("Xy98Za"); s.h.render();
+  await s.button("登録して始める").props.onPress();
+  assert.equal(signups[1][2].inviteCode, "Xy98Za");
+  assert.equal(signups[1][2].invitationId, "");
   assert.match(s.alerts.at(-1)[0], /確認メール/); s.h.unmount();
 });
 
 test("a failed signup retains the received code for a retry", async () => {
   const s = screenEnvironment("LoginScreen", {}, { signUp: async () => { throw new Error("synthetic signup failure"); } });
+  s.press("メールアドレスで続ける");
+  s.press("部員として参加");
   for (const [placeholder, value] of [["例: 山田", "Synthetic"], ["email@example.com", "synthetic@example.invalid"], ["パスワード", "synthetic-password"]]) {
     s.input(placeholder).props.onChangeText(value); s.h.render();
   }
@@ -188,7 +355,24 @@ test("join completion clears the invitation, while a newer invite survives an ol
     if (newer) s.changeInvite({ pendingInvitation: { code: "Xy98Za", id: "invite-2" } });
     result.resolve({ teamId: "joined" }); await joining; s.h.render();
     assert.equal(s.input("例:").props.value, newer ? "Xy98Za" : "");
-    assert.deepEqual(s.cleared, ["invite-1"]); s.h.unmount();
+    assert.deepEqual(s.cleared, newer ? [] : ["invite-1"]); s.h.unmount();
+  }
+});
+
+test("a different manual code or a link received during a manual join preserves the unused invitation", async () => {
+  for (const initiallyReceived of [true, false]) {
+    const invite = { id: "invite-2", code: "Xy98Za" }, result = deferred();
+    const s = screenEnvironment("TeamSelectScreen", { pendingInvitation: initiallyReceived ? invite : null },
+      { join: () => result.promise });
+    await tick(); s.h.render();
+    s.input("例:").props.onChangeText("Ab12Cd"); s.h.render();
+    const joining = s.button("参加する").props.onPress();
+    if (!initiallyReceived) s.changeInvite({ pendingInvitation: invite });
+    result.resolve({ teamId: "joined" }); await joining; s.h.render();
+    assert.equal(s.joined[0][0], "Ab12Cd");
+    assert.equal(s.input("例:").props.value, "Xy98Za");
+    assert.deepEqual(s.cleared, []);
+    s.h.unmount();
   }
 });
 

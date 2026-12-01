@@ -27,6 +27,9 @@ import {
   getFirestoreDiagnosticsText,
 } from "../services/firestoreSubscription";
 import { useAuth } from "../AuthContext";
+import AccountReauthenticationFields from "../components/AccountReauthenticationFields";
+import LoginMethods from "../components/LoginMethods";
+import { PASSWORD, hasAuthMethod, reauthenticateAccount, reauthenticationMethods, socialAuthErrorMessage } from "../services/socialAuth";
 import MembershipManagementModal, { AlumniArchiveModal } from "../components/MembershipManagementModal";
 import GradeOrderList from "../components/GradeOrderList";
 import { reorderTeamGrades } from "../services/gradeOrderService";
@@ -496,10 +499,11 @@ const SettingsScreen = ({
     useState("");
   const [ownershipTransferPassword, setOwnershipTransferPassword] =
     useState("");
-  const [showOwnershipTransferPassword, setShowOwnershipTransferPassword] =
-    useState(false);
+  const [ownershipMethod, setOwnershipMethod] = useState(null);
   const [isTransferringOwnership, setIsTransferringOwnership] =
     useState(false);
+  const ownershipBusy = useRef(false);
+  const ownershipMethods = reauthenticationMethods(user);
   const [absenceDeadlineDraft, setAbsenceDeadlineDraft] = useState(
     String(absenceDeadlineDaysBefore),
   );
@@ -841,9 +845,9 @@ const SettingsScreen = ({
 
     if (
       errorCode.includes("auth/invalid-credential") ||
-      errorCode.includes("auth/wrong-password")
+      errorCode.includes("auth/wrong-password") || errorCode === "auth/user-mismatch"
     ) {
-      Alert.alert("本人確認エラー", "現在のパスワードが正しくありません。");
+      Alert.alert("本人確認エラー", socialAuthErrorMessage(error));
       return;
     }
     if (
@@ -859,7 +863,7 @@ const SettingsScreen = ({
     if (reason === "recent-auth-required") {
       Alert.alert(
         "再認証が必要です",
-        "本人確認の有効時間が切れました。パスワードを再入力してください。",
+        "本人確認の有効時間が切れました。もう一度本人確認してください。",
       );
       return;
     }
@@ -895,14 +899,16 @@ const SettingsScreen = ({
     if (!isTeamCreator || isTransferringOwnership) return;
     setSelectedOwnershipTargetUid(targetUid);
     setOwnershipTransferPassword("");
-    setShowOwnershipTransferPassword(false);
+    setOwnershipMethod(ownershipMethods[0]);
     setIsOwnershipTransferModalVisible(true);
   };
 
-  const performOwnershipTransfer = async (targetUid, targetName) => {
+  const performOwnershipTransfer = async (expectedUser, targetUid, targetName) => {
+    if (ownershipBusy.current) return;
+    ownershipBusy.current = true;
     setIsTransferringOwnership(true);
     try {
-      await transferTeamOwnership(activeTeamId, targetUid);
+      await transferTeamOwnership(activeTeamId, targetUid, expectedUser);
       setTeamCreatedBy(targetUid);
       setSelectedOwnershipTargetUid("");
       Alert.alert(
@@ -913,46 +919,33 @@ const SettingsScreen = ({
       console.log("所有権移管エラー:", error?.code || error?.message);
       showOwnershipTransferError(error);
     } finally {
+      ownershipBusy.current = false;
       setIsTransferringOwnership(false);
     }
   };
 
   const handleConfirmOwnershipTransfer = async () => {
+    if (ownershipBusy.current || !ownershipMethods.includes(ownershipMethod)) return;
     const targetProfile = getOwnershipTargetProfile(
       selectedOwnershipTargetUid,
     );
-    const currentAuthUser = auth.currentUser;
     if (!activeTeamId || !targetProfile.uid) {
       Alert.alert("入力エラー", "移管先の管理者を確認できませんでした。");
       return;
     }
-    if (!currentAuthUser?.email) {
-      Alert.alert(
-        "本人確認エラー",
-        "メールアドレスでログイン中のユーザーを確認できませんでした。",
-      );
-      return;
-    }
-    if (!ownershipTransferPassword) {
+    if (ownershipMethod === PASSWORD && !ownershipTransferPassword) {
       Alert.alert("入力エラー", "現在のパスワードを入力してください。");
       return;
     }
 
+    ownershipBusy.current = true;
     setIsTransferringOwnership(true);
     try {
-      const credential = EmailAuthProvider.credential(
-        currentAuthUser.email,
-        ownershipTransferPassword,
-      );
-      await reauthenticateWithCredential(currentAuthUser, credential);
-      await currentAuthUser.getIdToken(true);
+      if (!(await reauthenticateAccount(user, ownershipMethod, ownershipTransferPassword))) return;
 
       const targetUid = targetProfile.uid;
       const targetName = targetProfile.name || "選択した管理者";
       setIsOwnershipTransferModalVisible(false);
-      setOwnershipTransferPassword("");
-      setShowOwnershipTransferPassword(false);
-      setIsTransferringOwnership(false);
 
       Alert.alert(
         "最終確認",
@@ -962,14 +955,15 @@ const SettingsScreen = ({
           {
             text: "所有権を移管する",
             style: "destructive",
-            onPress: () => performOwnershipTransfer(targetUid, targetName),
+            onPress: () => performOwnershipTransfer(user, targetUid, targetName),
           },
         ],
       );
     } catch (error) {
-      console.log("所有権移管の本人確認エラー:", error?.code || error?.message);
       showOwnershipTransferError(error);
     } finally {
+      setOwnershipTransferPassword("");
+      ownershipBusy.current = false;
       setIsTransferringOwnership(false);
     }
   };
@@ -1680,7 +1674,7 @@ const SettingsScreen = ({
                 </TouchableOpacity>
               </SectionCard>
 
-              <SectionCard
+              {hasAuthMethod(user, PASSWORD) && <SectionCard
                 isExp={expanded.myPassword}
                 onToggle={() => toggleSection("myPassword")}
                 title="🔑 パスワードの変更"
@@ -1760,7 +1754,7 @@ const SettingsScreen = ({
                     <Text style={styles.saveBtnText}>パスワードを変更</Text>
                   )}
                 </TouchableOpacity>
-              </SectionCard>
+              </SectionCard>}
 
               {isTeamCreator && !isStaffOrAbove && (
                 <SectionCard
@@ -1926,7 +1920,7 @@ const SettingsScreen = ({
                       チーム所有権の移管
                     </Text>
                     <Text style={styles.ownershipTransferDescription}>
-                      アカウントを削除またはチームから退会する場合は、先に別の管理者へ所有権を移管してください。移管前にパスワードで本人確認を行います。
+                      アカウントを削除またはチームから退会する場合は、先に別の管理者へ所有権を移管してください。移管前に連携済みのログイン方法で本人確認を行います。
                     </Text>
 
                     {ownershipTransferCandidates.length > 0 ? (
@@ -2004,7 +1998,7 @@ const SettingsScreen = ({
                 )}
               </SectionCard>
 
-              <SectionCard
+              {hasAuthMethod(user, PASSWORD) && <SectionCard
                 isExp={expanded.myPassword}
                 onToggle={() => toggleSection("myPassword")}
                 title="🔑 パスワードの変更"
@@ -2084,7 +2078,7 @@ const SettingsScreen = ({
                     <Text style={styles.saveBtnText}>パスワードを変更</Text>
                   )}
                 </TouchableOpacity>
-              </SectionCard>
+              </SectionCard>}
 
               <SectionCard
                 isExp={expanded.absence}
@@ -2796,6 +2790,7 @@ const SettingsScreen = ({
             </TouchableOpacity>
           </View>
 
+          <LoginMethods key={user?.uid} user={user} />
           <View style={styles.logoutContainer}>
             <TouchableOpacity style={styles.logoutBtn} onPress={handleLogout}>
               <Text style={styles.logoutBtnText}>🚪 ログアウト</Text>
@@ -2873,42 +2868,16 @@ const SettingsScreen = ({
               移管先：
               {getOwnershipTargetProfile(selectedOwnershipTargetUid).name ||
                 "選択した管理者"}
-              {"\n"}
-              本人確認のため、現在のパスワードを入力してください。
             </Text>
-            <Text style={styles.label}>現在のパスワード</Text>
-            <View style={styles.passwordRow}>
-              <TextInput
-                style={styles.passwordInput}
-                placeholder="現在のパスワード"
-                secureTextEntry={!showOwnershipTransferPassword}
-                value={ownershipTransferPassword}
-                onChangeText={setOwnershipTransferPassword}
-                autoCapitalize="none"
-                autoCorrect={false}
-                editable={!isTransferringOwnership}
-              />
-              <TouchableOpacity
-                style={styles.toggleBtn}
-                onPress={() =>
-                  setShowOwnershipTransferPassword(
-                    !showOwnershipTransferPassword,
-                  )
-                }
-                disabled={isTransferringOwnership}
-              >
-                <Text style={styles.toggleBtnText}>
-                  {showOwnershipTransferPassword ? "隠す" : "表示"}
-                </Text>
-              </TouchableOpacity>
-            </View>
+            <AccountReauthenticationFields methods={ownershipMethods} method={ownershipMethod} setMethod={setOwnershipMethod}
+              password={ownershipTransferPassword} setPassword={setOwnershipTransferPassword} busy={isTransferringOwnership} />
             <TouchableOpacity
               style={[
                 styles.ownershipConfirmBtn,
                 isTransferringOwnership && { opacity: 0.7 },
               ]}
               onPress={handleConfirmOwnershipTransfer}
-              disabled={isTransferringOwnership}
+              disabled={isTransferringOwnership || !ownershipMethods.includes(ownershipMethod)}
             >
               {isTransferringOwnership ? (
                 <ActivityIndicator color="#fff" />
@@ -2923,7 +2892,6 @@ const SettingsScreen = ({
               onPress={() => {
                 setIsOwnershipTransferModalVisible(false);
                 setOwnershipTransferPassword("");
-                setShowOwnershipTransferPassword(false);
               }}
               disabled={isTransferringOwnership}
             >

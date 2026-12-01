@@ -257,6 +257,16 @@ const PERSONAL_INFORMATION_PATTERNS = [
 ];
 
 const googleMapsServerApiKey = defineSecret("GOOGLE_MAPS_SERVER_API_KEY");
+const appleRevocationSettings = defineSecret("APPLE_SIGN_IN_REVOCATION");
+const androidAppleSettings = defineSecret("APPLE_SIGN_IN_ANDROID");
+const { revokeAppleAuthorization, selectIosAppleRevocationSettings } = require("./appleAuthorization");
+const { createAndroidAppleSignIn, parseAndroidAppleSettings } = require("./androidAppleSignIn");
+const getAndroidAppleSettings = () => parseAndroidAppleSettings(androidAppleSettings.value());
+const androidAppleSignIn = createAndroidAppleSignIn({ firestore, HttpsError, settings: getAndroidAppleSettings });
+const androidAppleOptions = { region: "asia-northeast1", maxInstances: 2, timeoutSeconds: 30, secrets: [androidAppleSettings] };
+exports.beginAndroidAppleSignIn = onCall(androidAppleOptions, androidAppleSignIn.begin);
+exports.androidAppleSignInReturn = onRequest(androidAppleOptions, androidAppleSignIn.callback);
+exports.finishAndroidAppleSignIn = onCall(androidAppleOptions, androidAppleSignIn.finish);
 
 const JAPAN_LOCATION_BIAS = {
   rectangle: {
@@ -797,11 +807,12 @@ const assertRecentAuthentication = (request) => {
   const currentTime = Math.floor(Date.now() / 1000);
   if (
     !Number.isFinite(authTime) ||
+    authTime <= 0 || authTime > currentTime + 60 ||
     currentTime - authTime > ACCOUNT_DELETION_REAUTH_MAX_AGE_SECONDS
   ) {
     throw new HttpsError(
       "failed-precondition",
-      "安全のため、パスワードを再入力して本人確認を行ってください。",
+      "安全のため、連携済みのログイン方法で本人確認を行ってください。",
       { reason: "recent-auth-required" },
     );
   }
@@ -1601,6 +1612,31 @@ exports.applySupportCaseRetention = onDocumentUpdated(
   },
 );
 
+async function requireTeamRegistration(transaction, token, uid, profile) {
+  const firebase = token?.firebase;
+  const socialProviders = ["google.com", "apple.com"];
+  if (!socialProviders.some(provider =>
+    firebase?.sign_in_provider === provider || Object.hasOwn(firebase?.identities || {}, provider))) {
+    return;
+  }
+  const consent = profile?.legalConsent;
+  const nonBlank = value => typeof value === "string" && value.trim().length > 0;
+  if (nonBlank(profile?.name) && consent?.minimumAgeConfirmed === true &&
+      consent.minorConsentRequirementAcknowledged === true &&
+      nonBlank(consent.termsVersion) && nonBlank(consent.privacyPolicyVersion)) {
+    return;
+  }
+
+  // As in the Rules, profile fields only identify a membership to verify.
+  const firstTeam = Array.isArray(profile?.teamIds) ? profile.teamIds[0] : null;
+  for (const teamId of new Set([profile?.activeTeamId, firstTeam])) {
+    if (typeof teamId !== "string" || !teamId || teamId.includes("/")) continue;
+    const memberRef = firestore.collection("teams").doc(teamId).collection("members").doc(uid);
+    if ((await transaction.get(memberRef)).exists) return;
+  }
+  throw new HttpsError("failed-precondition", "先に初回登録を完了してください。");
+}
+
 exports.joinTeamWithInvite = onCall(
   {
     region: "asia-northeast1",
@@ -1656,6 +1692,8 @@ exports.joinTeamWithInvite = onCall(
       if (!teamSnap.exists) {
         throw new HttpsError("not-found", "招待先のチームが見つかりません。");
       }
+
+      if (!memberSnap.exists) await requireTeamRegistration(transaction, request.auth.token, uid, userSnap.data());
 
       const teamIds = userSnap.exists ? normalizeTeamIds(userSnap.data()) : [];
       const isRemembered = teamIds.includes(teamId);
@@ -1828,16 +1866,44 @@ exports.deleteUserAccount = onCall(
     region: "asia-northeast1",
     timeoutSeconds: 540,
     memory: "512MiB",
+    secrets: [appleRevocationSettings, androidAppleSettings],
   },
   async (request) => {
     const uid = request.auth?.uid;
     if (!uid) {
       throw new HttpsError("unauthenticated", "ログインが必要です。");
     }
+    if (request.data?.expectedUid !== undefined && request.data.expectedUid !== uid) {
+      throw new HttpsError("permission-denied", "ログイン状態が変わりました。");
+    }
 
     assertRecentAuthentication(request);
     const context = await getAccountDeletionContext(uid);
     assertAccountDeletionEligible(context);
+    const account = await getAuth().getUser(uid);
+    const apple = account.providerData.find(provider => provider.providerId === "apple.com");
+    if (apple) {
+      const code = request.data?.appleAuthorizationCode;
+      const platform = request.data?.applePlatform ?? "ios";
+      if (request.auth.token.firebase?.sign_in_provider !== "apple.com" ||
+          (platform !== "ios" && platform !== "android") ||
+          typeof code !== "string" || !code || code.length > 2048) {
+        throw new HttpsError("failed-precondition", "Apple で本人確認してください。", { reason: "apple-reauth-required" });
+      }
+      try {
+        let settings = JSON.parse(appleRevocationSettings.value());
+        if (platform === "android") {
+          const { clientId, redirectUri } = getAndroidAppleSettings();
+          settings = { ...settings, clientId, redirectUri };
+        } else {
+          settings = selectIosAppleRevocationSettings(settings, request.data?.appleIosClientId);
+        }
+        await revokeAppleAuthorization({ code, providerUid: apple.uid, settings });
+      } catch {
+        // The caller retries with a fresh authorization code. No cleanup has started.
+        throw new HttpsError("failed-precondition", "Apple の連携を失効できませんでした。もう一度本人確認してください。", { reason: "apple-revoke-failed" });
+      }
+    }
 
     let anonymizedDocumentCount = 0;
     let anonymizedStorageFileCount = 0;
@@ -1915,6 +1981,9 @@ exports.transferTeamOwnership = onCall(
     const callerUid = request.auth?.uid;
     if (!callerUid) {
       throw new HttpsError("unauthenticated", "ログインが必要です。");
+    }
+    if (request.data?.expectedUid !== undefined && request.data.expectedUid !== callerUid) {
+      throw new HttpsError("permission-denied", "ログイン状態が変わりました。");
     }
 
     assertRecentAuthentication(request);

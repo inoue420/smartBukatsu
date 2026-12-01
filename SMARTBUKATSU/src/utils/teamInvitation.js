@@ -41,7 +41,7 @@ function invitationMessage(teamName, input) {
     `① アプリをインストール\n${link}&step=download\n\n` +
     `② インストール後、このメッセージに戻って参加リンクを押してください\n${link}\n` +
     "招待コードが自動入力されます。\nすでにアプリをお使いの方は②から進めます。\n\n" +
-    "初めての方は、新規登録・利用条件の確認・確認メールの手続きをお願いします。\n\n" +
+    "初めての方は、Google・Apple・メールのいずれかで登録できます。表示名と利用条件を確認してください。メール確認を求められた場合は、確認メールのリンクを開いてアプリに戻ってください。\n\n" +
     `自動入力されない場合の招待コード：${code}\n` +
     "リンクで開けない場合はアプリを最新版に更新してください。LINE内で開けない場合は、メニューから外部ブラウザで開いてください。";
 }
@@ -57,16 +57,21 @@ function createInvitationManager({ storage, getInitialURL, subscribeUrls, readRe
     snapshot = { ...snapshot, ...changes };
     listeners.forEach(listener => listener(snapshot));
   };
-  const persist = (key, value) => {
-    writes = writes.then(() => value === null ? storage.removeItem(key) : storage.setItem(key, value))
+  const persist = operation => {
+    writes = writes.then(operation)
       .catch(() => { publish({ storageError: true }); });
     return writes;
   };
-  const accept = code => {
+  const accept = (code, fromInstallReferrer = false) => {
     generation += 1;
-    const pendingInvitation = { code, id: `${now()}-${++sequence}`, receivedAt: now() };
-    publish({ pendingInvitation });
-    persist(PENDING_KEY, JSON.stringify(pendingInvitation));
+    const previous = snapshot.pendingInvitation;
+    const pendingInvitation = previous?.code === code ? previous
+      : { code, id: `${now()}-${++sequence}`, receivedAt: now() };
+    persist(async () => {
+      await storage.setItem(PENDING_KEY, JSON.stringify(pendingInvitation));
+      if (fromInstallReferrer) await storage.setItem(REFERRER_KEY, "1");
+    });
+    if (pendingInvitation !== previous) publish({ pendingInvitation });
   };
   const receiveUrl = url => {
     const code = parseInvitationUrl(url, development);
@@ -79,16 +84,23 @@ function createInvitationManager({ storage, getInitialURL, subscribeUrls, readRe
       timer = setTimeout(() => reject(new Error("Native invitation lookup timed out")), nativeTimeout);
     })]).finally(() => clearTimeout(timer));
   };
+  const clearInvitation = expectedId => {
+    if (!expectedId || snapshot.pendingInvitation?.id !== expectedId) return false;
+    generation += 1;
+    persist(() => storage.removeItem(PENDING_KEY));
+    publish({ pendingInvitation: null });
+    return true;
+  };
   return {
     getSnapshot: () => snapshot,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     receiveUrl,
-    clearInvitation(expectedId) {
-      if (!expectedId || snapshot.pendingInvitation?.id !== expectedId) return false;
-      generation += 1;
-      publish({ pendingInvitation: null });
-      persist(PENDING_KEY, null);
-      return true;
+    clearInvitation,
+    completeInvitation(expectedId, code) {
+      if (snapshot.pendingInvitation?.code === normalizeInviteCode(code)) {
+        clearInvitation(expectedId);
+      }
+      return snapshot.pendingInvitation;
     },
     initialize() {
       if (started) return started;
@@ -112,10 +124,13 @@ function createInvitationManager({ storage, getInitialURL, subscribeUrls, readRe
         if (readReferrer && !checked) {
           try {
             const referrer = await bounded(readReferrer);
-            // Consume once even if another invitation already has priority.
-            persist(REFERRER_KEY, "1");
             const code = parseInstallInvitation(referrer);
-            if (code && generation === initialGeneration && !snapshot.pendingInvitation) accept(code);
+            if (code && generation === initialGeneration && !snapshot.pendingInvitation) {
+              accept(code, true);
+            } else {
+              // A link or already saved invitation has priority over the install referrer.
+              persist(() => storage.setItem(REFERRER_KEY, "1"));
+            }
           } catch { /* Retry on the next app launch if the Play service was unavailable. */ }
         }
         publish({ invitationReady: true });

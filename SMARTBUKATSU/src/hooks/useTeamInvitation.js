@@ -15,6 +15,8 @@ const manager = createInvitationManager({
   readReferrer: Platform.OS === "android" ? () => Application.getInstallReferrerAsync() : null,
 });
 
+export const completeTeamInvitation = manager.completeInvitation;
+
 export function useTeamInvitation() {
   const [snapshot, setSnapshot] = useState(manager.getSnapshot);
   useEffect(() => {

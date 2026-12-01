@@ -9,7 +9,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "../AuthContext";
-import { useTeamInvitation } from "../hooks/useTeamInvitation";
+import AccountDeletionAction from "../components/AccountDeletionAction";
 
 const EmailVerificationScreen = () => {
   const {
@@ -21,7 +21,6 @@ const EmailVerificationScreen = () => {
     pendingRegistration,
     restartTeamRegistration,
   } = useAuth();
-  const { clearInvitation } = useTeamInvitation();
   const [activeAction, setActiveAction] = useState(null);
 
   const runAction = async (action, callback) => {
@@ -38,9 +37,6 @@ const EmailVerificationScreen = () => {
     runAction("refresh", async () => {
       try {
         const verified = await refreshEmailVerification();
-        if (verified && pendingRegistration?.role === "member" && pendingRegistration.invitationId) {
-          clearInvitation(pendingRegistration.invitationId);
-        }
         if (!verified) {
           Alert.alert(
             "確認待ちです",
@@ -48,7 +44,6 @@ const EmailVerificationScreen = () => {
           );
         }
       } catch (error) {
-        console.log("メール確認状態の再取得エラー:", error);
         Alert.alert(
           "確認・登録を完了できませんでした",
           error.message || "通信状態を確認して、もう一度お試しください。",
@@ -64,8 +59,7 @@ const EmailVerificationScreen = () => {
           "確認メールを再送しました",
           "受信トレイに見当たらない場合は、迷惑メールフォルダもご確認ください。",
         );
-      } catch (error) {
-        console.log("確認メール再送エラー:", error);
+      } catch {
         Alert.alert(
           "再送できませんでした",
           "短時間に繰り返し送信した場合は、時間をおいてもう一度お試しください。",
@@ -98,7 +92,9 @@ const EmailVerificationScreen = () => {
         <Text style={styles.description}>
           {isEmailVerified
             ? "メールアドレスの確認は完了しています。下のボタンを押して登録を完了してください。"
-            : "確認メールのリンクを開き、この画面で確認状態を再取得してください。チームへの参加・作成はメール確認後に完了します。"}
+            : user?.email
+              ? "確認メールのリンクを開き、この画面で確認状態を再取得してください。チームへの参加・作成はメール確認後に完了します。"
+              : "確認に使えるメールアドレスを取得できませんでした。学校・家庭で管理されているアカウントの場合は、保護者・管理者に相談するか、利用が許可された別の方法をお試しください。"}
         </Text>
         <View style={styles.emailBox}>
           <Text style={styles.emailLabel}>送信先</Text>
@@ -135,7 +131,7 @@ const EmailVerificationScreen = () => {
           </TouchableOpacity>
         )}
 
-        <TouchableOpacity
+        {!isEmailVerified && Boolean(user?.email) && <TouchableOpacity
           style={[styles.secondaryButton, isBusy && styles.disabledButton]}
           onPress={handleResend}
           disabled={isBusy}
@@ -145,7 +141,7 @@ const EmailVerificationScreen = () => {
           ) : (
             <Text style={styles.secondaryButtonText}>確認メールを再送</Text>
           )}
-        </TouchableOpacity>
+        </TouchableOpacity>}
 
         <TouchableOpacity
           style={styles.signOutButton}
@@ -158,6 +154,7 @@ const EmailVerificationScreen = () => {
             <Text style={styles.signOutButtonText}>ログアウト</Text>
           )}
         </TouchableOpacity>
+        <AccountDeletionAction disabled={isBusy} />
       </View>
     </SafeAreaView>
   );

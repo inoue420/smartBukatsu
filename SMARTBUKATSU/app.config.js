@@ -6,6 +6,8 @@ const appJson = require("./app.json");
 const { captureConfigEnabled, captureFirebaseConfig } = require("./src/config/captureEnvironment");
 const { assertAdMobAgeTreatmentPatched } = require("./scripts/patchAdMobAgeTreatment.cjs");
 const isCaptureConfig = captureConfigEnabled(process.env);
+const captureSocialAuth = process.env.SMARTBUKATSU_CAPTURE_SOCIAL_AUTH === "1";
+if (captureSocialAuth && !isCaptureConfig) throw new Error("Mock social auth requires local capture mode.");
 
 const ADMOB_SAMPLE_ANDROID_APP_ID =
   "ca-app-pub-3940256099942544~3347511713";
@@ -40,6 +42,23 @@ module.exports = ({ config }) => {
   const appVariant = process.env.APP_VARIANT || "production";
   const isDevelopmentBuild = appVariant === "development";
   const isProductionBuild = appVariant === "production";
+  const socialAuthEnabledByDefault = isDevelopmentBuild || isProductionBuild;
+  const socialAuthEnabled = !isCaptureConfig && (socialAuthEnabledByDefault ||
+    process.env.EXPO_PUBLIC_SOCIAL_AUTH_TEST_ENABLED === "true");
+  const googleWebClientId = process.env.EXPO_PUBLIC_AUTH_GOOGLE_WEB_CLIENT_ID;
+  const googleIosClientId = process.env.EXPO_PUBLIC_AUTH_GOOGLE_IOS_CLIENT_ID;
+  if (socialAuthEnabled) {
+    expoPlugins.push("expo-apple-authentication");
+    const iosClientSuffix = ".apps.googleusercontent.com";
+    if (googleIosClientId?.endsWith(iosClientSuffix)) {
+      const clientId = googleIosClientId.slice(0, -iosClientSuffix.length);
+      expoPlugins.push(["@react-native-google-signin/google-signin", { iosUrlScheme: `com.googleusercontent.apps.${clientId}` }]);
+    }
+  }
+  const scheme = isDevelopmentBuild ? "smartbukatsu-dev" : appJson.expo.scheme;
+  const androidAppleReturnUri = socialAuthEnabled && (socialAuthEnabledByDefault ||
+    process.env.EXPO_PUBLIC_ANDROID_APPLE_AUTH_TEST_ENABLED === "true")
+    ? `${scheme}://apple-auth` : undefined;
   const androidAdMobAppId =
     (isCaptureConfig ? ADMOB_SAMPLE_ANDROID_APP_ID : process.env.EXPO_PUBLIC_ADMOB_ANDROID_APP_ID) ||
     (!isProductionBuild ? ADMOB_SAMPLE_ANDROID_APP_ID : null);
@@ -177,10 +196,11 @@ module.exports = ({ config }) => {
     ...appJson.expo,
 
     name: isDevelopmentBuild ? "SMARTBUKATSU Dev" : appJson.expo.name,
-    scheme: isDevelopmentBuild ? "smartbukatsu-dev" : appJson.expo.scheme,
+    scheme,
     plugins: expoPlugins,
     ios: {
       ...(appJson.expo.ios || {}),
+      ...(socialAuthEnabled ? { usesAppleSignIn: true } : {}),
       associatedDomains: [...new Set([...(appJson.expo.ios?.associatedDomains || []), "applinks:sharprise.jp"])],
       icon: isDevelopmentBuild
         ? "./assets/icon_ios_dev.png"
@@ -229,6 +249,7 @@ module.exports = ({ config }) => {
     extra: {
       ...(config.extra || {}),
       ...(appJson.expo.extra || {}),
+      socialAuth: { enabled: socialAuthEnabled, googleWebClientId, googleIosClientId, androidAppleReturnUri },
 
       firebaseApiKey: process.env.EXPO_PUBLIC_FIREBASE_API_KEY,
       authDomain: process.env.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN,
@@ -238,7 +259,7 @@ module.exports = ({ config }) => {
       appId: process.env.EXPO_PUBLIC_FIREBASE_APP_ID,
       measurementId: process.env.EXPO_PUBLIC_FIREBASE_MEASUREMENT_ID,
 
-      ...(isCaptureConfig ? { ...captureFirebaseConfig(), captureMode: true } : {}),
+      ...(isCaptureConfig ? { ...captureFirebaseConfig(), captureMode: true, captureSocialAuth } : {}),
 
       eas: {
         projectId: "e741f7bd-7361-4112-aa43-06b192f2be13",

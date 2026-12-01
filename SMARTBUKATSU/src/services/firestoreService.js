@@ -23,6 +23,7 @@ import { httpsCallable } from "firebase/functions";
 import { measuredOnSnapshot } from "./firestoreSubscription";
 import { auth, db, cloudFunctions } from "../firebase";
 import { LEGAL_POLICY_VERSION, PRIVACY_POLICY_VERSION, MINIMUM_USER_AGE } from "../legal";
+import { hasRegistrationConsent } from "../utils/registrationProfile";
 import { validateNote, contentFingerprint, validateTasks, noteAcknowledgementId, isNoteSummaryCurrent, timestampsEqual } from "../utils/tacticalNotes";
 import { uploadTacticalNoteImage } from "./tacticalNoteAttachmentService";
 import { sendWorkspaceReaction } from "./workspaceReactionService";
@@ -863,34 +864,40 @@ export async function checkAccountDeletionEligibility() {
   return response.data;
 }
 
-export async function deleteCurrentUserAccount() {
+export async function deleteCurrentUserAccount(expectedUser = auth.currentUser, { appleAuthorizationCode, applePlatform, appleIosClientId } = {}) {
   const currentUser = auth.currentUser;
-  if (!currentUser) {
+  if (!currentUser || currentUser !== expectedUser) {
     throw new Error("Authentication is required. Please sign in again.");
   }
 
   await currentUser.getIdToken(true);
+  if (auth.currentUser !== expectedUser) throw new Error("ログイン状態が変わりました。");
   const deleteAccount = httpsCallable(cloudFunctions, "deleteUserAccount");
-  const response = await deleteAccount();
+  const response = await deleteAccount({
+    expectedUid: expectedUser.uid,
+    ...(appleAuthorizationCode ? { appleAuthorizationCode, applePlatform } : {}),
+    ...(appleAuthorizationCode && applePlatform === "ios" && appleIosClientId ? { appleIosClientId } : {}),
+  });
   return response.data;
 }
 
-export async function transferTeamOwnership(teamId, targetUid) {
+export async function transferTeamOwnership(teamId, targetUid, expectedUser = auth.currentUser) {
   if (!teamId || !targetUid) {
     throw new Error("チームまたは移管先の管理者を確認できませんでした。");
   }
 
   const currentUser = auth.currentUser;
-  if (!currentUser) {
+  if (!currentUser || currentUser !== expectedUser) {
     throw new Error("Authentication is required. Please sign in again.");
   }
 
   await currentUser.getIdToken(true);
+  if (auth.currentUser !== expectedUser) throw new Error("ログイン状態が変わりました。");
   const transferOwnership = httpsCallable(
     cloudFunctions,
     "transferTeamOwnership",
   );
-  const response = await transferOwnership({ teamId, targetUid });
+  const response = await transferOwnership({ teamId, targetUid, expectedUid: expectedUser.uid });
   return response.data;
 }
 
@@ -953,14 +960,7 @@ export async function removeTeamArrayItem(teamId, field, value) {
 // ==========================================
 // 🚀 新規登録フロー
 // ==========================================
-export async function executeRegistration(
-  uid,
-  role,
-  userName,
-  teamName,
-  inviteCodeInput,
-  { emailVerificationRequired = false, legalConsent = {}, sport = {}, deferTeam = false } = {},
-) {
+export async function saveRegistrationProfile(uid, userName, legalConsent = {}, emailVerificationRequired = true) {
   if (
     legalConsent.minimumAgeConfirmed !== true ||
     legalConsent.minorConsentRequirementAcknowledged !== true ||
@@ -970,32 +970,54 @@ export async function executeRegistration(
     throw new Error("利用条件への同意を確認できませんでした。");
   }
 
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== uid) throw new Error("ログイン状態が変わりました。");
   const userRef = doc(db, "users", uid);
-  await setDoc(
-    userRef,
-    {
-      name: userName,
-      createdAt: serverTimestamp(),
-      emailVerificationRequired: emailVerificationRequired === true,
-      legalConsent: {
+  return runTransaction(db, async transaction => {
+    const snapshot = await transaction.get(userRef);
+    if (auth.currentUser !== currentUser) throw new Error("ログイン状態が変わりました。");
+    const existing = snapshot.data() || {};
+    const storedName = typeof existing.name === "string" ? existing.name.trim() : "";
+    const name = storedName || (typeof userName === "string" ? userName.trim() : "");
+    if (!name) throw new Error("表示名を入力してください。");
+    const update = {};
+    if (!storedName) update.name = name;
+    if (!existing.createdAt) update.createdAt = serverTimestamp();
+    if (existing.emailVerificationRequired === undefined) {
+      update.emailVerificationRequired = emailVerificationRequired === true;
+    }
+    if (!hasRegistrationConsent(existing.legalConsent)) {
+      update.legalConsent = {
         minimumAge: MINIMUM_USER_AGE,
         minimumAgeConfirmed: true,
         minorConsentRequirementAcknowledged: true,
         termsVersion: LEGAL_POLICY_VERSION,
         privacyPolicyVersion: PRIVACY_POLICY_VERSION,
         acceptedAt: serverTimestamp(),
-      },
-    },
-    { merge: true },
-  );
+      };
+    }
+    if (Object.keys(update).length) transaction.set(userRef, update, { merge: true });
+    return name;
+  });
+}
+
+export async function executeRegistration(
+  uid,
+  role,
+  userName,
+  teamName,
+  inviteCodeInput,
+  { emailVerificationRequired = false, legalConsent = {}, sport = {}, deferTeam = false } = {},
+) {
+  const name = await saveRegistrationProfile(uid, userName, legalConsent, emailVerificationRequired);
 
   if (deferTeam) return { type: "pending" };
 
   if (role === "admin") {
-    return createTeam(uid, teamName, userName, sport);
+    return createTeam(uid, teamName, name, sport);
   }
 
-  return joinTeamWithInvite(uid, inviteCodeInput, userName);
+  return joinTeamWithInvite(uid, inviteCodeInput, name);
 }
 
 // ==========================================

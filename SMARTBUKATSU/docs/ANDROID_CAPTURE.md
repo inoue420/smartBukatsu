@@ -171,6 +171,20 @@ pwsh -File scripts/startAndroidCapture.ps1 open
 
 ### 検証と停止
 
+認証改善（SB-20261130-001）のモックを試す場合は、SMARTBUKATSU Devを入れたAndroidエミュレーターを1台起動し、同じPowerShellから次を実行する。USBで検証する場合は、`CAPTURE_ANDROID_TARGET` を `usb` にする。
+
+```powershell
+$env:CAPTURE_ANDROID_TARGET = 'emulator'
+$env:SMARTBUKATSU_CAPTURE_SOCIAL_AUTH = '1'
+node scripts/androidCapture/run.cjs start
+node scripts/androidCapture/run.cjs status
+node scripts/androidCapture/run.cjs open
+```
+
+`status` で `ready` と `mockSocialAuth` が `true` になったら `open` を実行する。既に通常のCaptureが起動中なら、その作業を終えてから `stop` で停止し、上記の設定で起動し直す。ログイン画面のモック認証から、Google A/B、Appleの実メール相当／非公開メール相当を選べる。後から設定の「ログイン方法」で連携するアカウントも同じ一覧から選ぶ。初回登録と招待参加を完了してからログアウトし、同じ架空ユーザーで戻ると、所属と表示名の保持を確認できる。別UIDに連携済みの架空ユーザーを選ぶと競合の案内を確認できる。招待コードは上記の練習用管理者でアプリを開き、チームの招待画面で確認する。
+
+この手順は既存のローカルAuth Emulatorを使う。Apple・Googleの実ログイン画面、実際のAppleトークン失効・アカウント削除は配布版で確認する。
+
 ```powershell
 node --test scripts/androidCapture/captureEnvironment.test.cjs
 node scripts/androidCapture/verify.cjs
