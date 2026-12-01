@@ -11,6 +11,8 @@ import { transferVideo } from "./youtubeUploadProtocol";
 const api = httpsCallable(cloudFunctions, "youtubeUpload");
 const access = httpsCallable(cloudFunctions, "getYoutubeUploadAccess");
 const storageKey = (owner, kind) => "youtubeUpload:" + JSON.stringify([owner.uid, kind === "connection" ? null : owner.teamId, kind]);
+const uploadOperations = new Map();
+const unsavedIntents = new Map();
 
 function account(owner) {
   if (!owner.uid || auth.currentUser?.uid !== owner.uid) throw new Error("ログイン状態が変わりました。");
@@ -43,6 +45,43 @@ export async function storeUpload(owner, kind, value) {
   return AsyncStorage.setItem(key, JSON.stringify(value));
 }
 
+export async function runUploadOperation(owner, work) {
+  const key = storageKey(owner, "job");
+  if (uploadOperations.has(key)) throw new Error("前の操作の終了後にもう一度お試しください。");
+  const operation = Promise.resolve().then(work);
+  uploadOperations.set(key, operation);
+  try {
+    return await operation;
+  } finally {
+    uploadOperations.delete(key);
+  }
+}
+
+export async function loadUploadRegistration(owner) {
+  account(owner);
+  const key = storageKey(owner, "job");
+  // A previous form can still be finishing an upload or clearing its record.
+  while (uploadOperations.has(key)) {
+    await uploadOperations.get(key).catch(() => {});
+  }
+  const [job, intent] = await Promise.all([loadUpload(owner, "job"), loadUpload(owner, "intent")]);
+  account(owner);
+  return job ?? unsavedIntents.get(key) ?? intent;
+}
+
+export async function discardUploadRegistration(owner) {
+  account(owner);
+  await storeUpload(owner, "intent", null);
+  await storeUpload(owner, "job", null);
+  unsavedIntents.delete(storageKey(owner, "job"));
+}
+
+export function getUploadedVideoUrl(job) {
+  if (typeof job?.projectId !== "string" || !job.projectId || job.projectId.includes("/") ||
+      typeof job.videoId !== "string" || !/^[\w-]{11}$/.test(job.videoId)) return null;
+  return "https://www.youtube.com/watch?v=" + job.videoId;
+}
+
 export async function connectYoutube(owner, check, requiredChannelId) {
   const scheme = Constants.expoConfig?.scheme;
   const begin = await call(owner, "authorize", { scheme });
@@ -70,7 +109,7 @@ export async function describeConnection(owner, saved) {
 
 export async function disconnectYoutube(owner, grant) {
   await call(owner, "disconnect", { connection: grant.connection });
-  await storeUpload(owner, "job", null);
+  await discardUploadRegistration(owner);
   await storeUpload(owner, "connection", null);
 }
 
@@ -92,13 +131,26 @@ export function inspectVideo(asset) {
   return { uri: asset.uri, name: asset.fileName || "選択した動画", mime, size, modified: file.modificationTime };
 }
 
-export async function startUpload(owner, grant, source, metadata, draft) {
+export async function startUpload(owner, grant, source, metadata, draft, pending) {
+  account(owner);
+  const intent = {
+    projectId: pending?.projectId ?? doc(collection(db, "teams", owner.teamId, "projects")).id,
+    channelId: grant.channelId, draft, title: metadata.title, privacy: metadata.privacy,
+  };
+  const key = storageKey(owner, "job");
+  // Hold the intent in memory as well until the device has recorded it.
+  unsavedIntents.set(key, intent);
+  if (await loadUpload(owner, "job")) {
+    unsavedIntents.delete(key);
+    throw new Error("端末の投稿記録が変わりました。内容を確認してから続けてください。");
+  }
+  await storeUpload(owner, "intent", intent);
+  unsavedIntents.delete(key);
   const { session } = await call(owner, "start", { connection: grant.connection, channelId: grant.channelId,
     ...metadata, mime: source.mime, size: source.size });
-  const projectId = doc(collection(db, "teams", owner.teamId, "projects")).id;
-  const job = { source, session, channelId: grant.channelId, draft, projectId,
-    title: metadata.title, privacy: metadata.privacy };
+  const job = { ...intent, source, session };
   await storeUpload(owner, "job", job);
+  await storeUpload(owner, "intent", null);
   return job;
 }
 
@@ -152,28 +204,32 @@ export function checkVideo(owner, grant, videoId) {
 }
 
 export async function saveUploadedProject(owner, project) {
-  account(owner);
-  const job = await loadUpload(owner, "job");
-  if (job) {
-    if (job.projectId !== project.id || !job.videoId ||
-        project.videoUrl !== "https://www.youtube.com/watch?v=" + job.videoId) {
+  return runUploadOperation(owner, async () => {
+    account(owner);
+    const job = await loadUpload(owner, "job");
+    const url = getUploadedVideoUrl(job);
+    if (project.createdBy !== owner.uid || !project.id || !project.videoUrl ||
+        (job && (!url || job.projectId !== project.id || url !== project.videoUrl))) {
       throw new Error("端末の投稿記録と登録先が一致しません。");
     }
-    const { title, type, participants, tagGroupId } = project;
-    await storeUpload(owner, "job", { ...job, draft: { title, type, participants, tagGroupId } });
-  }
-  if (!await canUpload(owner)) throw new Error("投稿権限を確認できません。");
-  const ref = doc(db, "teams", owner.teamId, "projects", project.id);
-  await runTransaction(db, async tx => {
-    account(owner);
-    const existing = await tx.get(ref);
-    if (existing.exists()) {
-      if (existing.data().createdBy !== owner.uid || existing.data().videoUrl !== project.videoUrl) {
-        throw new Error("この登録先には別の動画があります。");
-      }
-      return;
+    if (job) {
+      const { title, type, participants, tagGroupId } = project;
+      await storeUpload(owner, "job", { ...job, draft: { title, type, participants, tagGroupId } });
     }
-    tx.set(ref, { ...project, teamId: owner.teamId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    if (!await canUpload(owner)) throw new Error("投稿権限を確認できません。");
+    const ref = doc(db, "teams", owner.teamId, "projects", project.id);
+    await runTransaction(db, async tx => {
+      account(owner);
+      const existing = await tx.get(ref);
+      if (existing.exists()) {
+        if (existing.data().createdBy !== owner.uid || existing.data().videoUrl !== project.videoUrl) {
+          throw new Error("この登録先には別の動画があります。");
+        }
+        return;
+      }
+      if (!job) throw new Error("端末の投稿記録が見つかりません。");
+      tx.set(ref, { ...project, teamId: owner.teamId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    });
+    if (job) await discardUploadRegistration(owner);
   });
-  await storeUpload(owner, "job", null);
 }
