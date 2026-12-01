@@ -1,0 +1,11 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["YoutubeBackgroundUploadModule"],
+    "appDelegateSubscribers": ["YoutubeBackgroundUploadSubscriber"],
+    "debugOnly": true
+  },
+  "android": {
+    "modules": ["expo.modules.youtubebackgroundupload.YoutubeBackgroundUploadModule"]
+  }
+}

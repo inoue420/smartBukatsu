@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
-import { requireNativeModule } from "expo";
+import { requireNativeModule, requireOptionalNativeModule } from "expo";
 import { fetch as nativeFetch } from "expo/fetch";
 import * as WebBrowser from "expo-web-browser";
 import { collection, doc, runTransaction, serverTimestamp } from "firebase/firestore";
@@ -64,22 +64,44 @@ export async function loadUploadRegistration(owner) {
   while (uploadOperations.has(key)) {
     await uploadOperations.get(key).catch(() => {});
   }
-  const [job, intent] = await Promise.all([loadUpload(owner, "job"), loadUpload(owner, "intent")]);
-  account(owner);
-  return job ?? unsavedIntents.get(key) ?? intent;
+  const native = getBackgroundUploadPrototype();
+  const read = async () => {
+    const [job, intent] = await Promise.all([loadUpload(owner, "job"), loadUpload(owner, "intent")]);
+    account(owner);
+    if (job?.session && !job.videoId && native?.getCompletedVideo) {
+      const videoId = await native.getCompletedVideo(job.projectId);
+      account(owner);
+      if (validVideoId(videoId)) return storeCompletedUpload(owner, job, videoId);
+    }
+    return job ?? unsavedIntents.get(key) ?? intent;
+  };
+  return native?.getCompletedVideo ? runUploadOperation(owner, read) : read();
 }
 
 export async function discardUploadRegistration(owner) {
   account(owner);
+  const native = getBackgroundUploadPrototype();
+  const job = native?.clearCompletedVideo ? await loadUpload(owner, "job") : null;
   await storeUpload(owner, "intent", null);
   await storeUpload(owner, "job", null);
   unsavedIntents.delete(storageKey(owner, "job"));
+  if (job) await native.clearCompletedVideo(job.projectId);
 }
 
 export function getUploadedVideoUrl(job) {
   if (typeof job?.projectId !== "string" || !job.projectId || job.projectId.includes("/") ||
-      typeof job.videoId !== "string" || !/^[\w-]{11}$/.test(job.videoId)) return null;
+      !validVideoId(job.videoId)) return null;
   return "https://www.youtube.com/watch?v=" + job.videoId;
+}
+
+function validVideoId(value) {
+  return typeof value === "string" && /^[\w-]{11}$/.test(value);
+}
+
+async function storeCompletedUpload(owner, job, videoId) {
+  const done = { ...job, videoId, source: null, session: null };
+  await storeUpload(owner, "job", done);
+  return done;
 }
 
 export async function connectYoutube(owner, check, requiredChannelId) {
@@ -154,13 +176,96 @@ export async function startUpload(owner, grant, source, metadata, draft, pending
   return job;
 }
 
-export async function sendUpload(owner, grant, job, signal, progress, check) {
+export function getBackgroundUploadPrototype() {
+  if (Constants.expoConfig?.scheme !== "smartbukatsu-dev") return null;
+  return requireOptionalNativeModule("YoutubeBackgroundUpload");
+}
+
+// Native code handles interrupted requests while the UI is suspended. A new
+// permit goes through the existing server-side permission check.
+function authorizationExpired() {
+  const error = new Error("認可の期限が切れました。同じ投稿を再開してください。");
+  error.code = "ERR_YOUTUBE_AUTH_EXPIRED";
+  return error;
+}
+
+async function sendBackgroundUpload(owner, grant, job, signal, progress, check, native) {
+  try {
+    return await sendWithBackgroundPermit(owner, grant, job, signal, progress, check, native);
+  } catch (error) {
+    if (signal.aborted || error.code !== "ERR_YOUTUBE_AUTH_EXPIRED") throw error;
+    return sendWithBackgroundPermit(owner, grant, job, signal, progress, check, native);
+  }
+}
+
+async function sendWithBackgroundPermit(owner, grant, job, signal, progress, check, native) {
+  const { source } = job;
+  if (await native.hasTransfer()) {
+    throw new Error("以前の転送が処理中です。時間をおいて同じ投稿を再開してください。");
+  }
+  check();
+  if (signal.aborted) throw new Error("送信を一時停止しました。");
+  const { location, accessToken, expiresIn } = await call(owner, "resume", {
+    connection: grant.connection, session: job.session,
+  });
+  const deadline = Date.now() + (Number(expiresIn) - 60) * 1000;
+  if (!Number.isFinite(deadline) || deadline <= Date.now()) throw authorizationExpired();
+  if (!/^https:\/\/(?:www|upload|youtube)\.googleapis\.com\//.test(location)) {
+    throw new Error("再開情報を確認できません。");
+  }
+  check();
+  if (signal.aborted) throw new Error("送信を一時停止しました。");
+  const probe = await nativeFetch(location, { method: "PUT", redirect: "manual", signal,
+    headers: { "Content-Range": "bytes */" + source.size, "Content-Type": source.mime,
+      Authorization: "Bearer " + accessToken }, body: new Uint8Array(0) });
+  if (probe.status === 200 || probe.status === 201) return (await probe.json())?.id;
+  if (probe.status === 401) throw authorizationExpired();
+  if (probe.status === 404 || probe.status === 410) {
+    throw new Error("再開期限が切れています。YouTube Studioで投稿結果を確認してください。");
+  }
+  const range = probe.headers.get("range");
+  const match = /^bytes=0-(\d+)$/.exec(range || "");
+  const offset = range == null ? 0 : match ? Number(match[1]) + 1 : NaN;
+  if (probe.status !== 308 || !Number.isSafeInteger(offset) || offset < 0 || offset >= source.size) {
+    throw new Error("YouTubeの受信位置または投稿結果を確認できません。同じ投稿を再開してください。");
+  }
+  const file = localFile(source.uri);
+  if (!file.exists || file.size !== source.size || file.modificationTime !== source.modified) {
+    throw new Error("元の動画が端末にありません。YouTube Studioで投稿状況を確認してください。");
+  }
+  check();
+  if (signal.aborted) throw new Error("送信を一時停止しました。");
+  if (Date.now() >= deadline) throw authorizationExpired();
+
+  const pause = () => { native.pause().catch(() => {}); };
+  let active = true;
+  signal.addEventListener("abort", pause, { once: true });
+  const timer = setInterval(() => {
+    native.progress().then(sent => {
+      if (active) progress(Math.min(0.99, (offset + sent) / source.size));
+    }).catch(() => {});
+  }, 1000);
+  try {
+    progress(offset / source.size, offset);
+    if (native.sendForProject) {
+      return await native.sendForProject(job.projectId, source.uri, location, accessToken,
+        source.mime, offset, source.size, deadline);
+    }
+    return await native.send(source.uri, location, accessToken, source.mime, offset, source.size, deadline);
+  } finally {
+    active = false;
+    clearInterval(timer);
+    signal.removeEventListener("abort", pause);
+  }
+}
+
+async function sendForegroundUpload(owner, grant, job, signal, progress, check) {
   let permit;
   let refreshAt = 0;
   let checkAt = 0;
   let handle;
   try {
-    const id = await transferVideo({
+    return await transferVideo({
       size: job.source.size, mime: job.source.mime, progress,
       async check() {
         check();
@@ -191,12 +296,19 @@ export async function sendUpload(owner, grant, job, signal, progress, check) {
         headers: { ...headers, Authorization: "Bearer " + permit.accessToken }, body, signal }),
       wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
     });
-    const done = { ...job, videoId: id, source: null, session: null };
-    await storeUpload(owner, "job", done);
-    return done;
   } finally {
     handle?.close();
   }
+}
+
+export async function sendUpload(owner, grant, job, signal, progress, check, prototype) {
+  const id = prototype
+    ? await sendBackgroundUpload(owner, grant, job, signal, progress, check, prototype)
+    : await sendForegroundUpload(owner, grant, job, signal, progress, check);
+  if (!validVideoId(id)) {
+    throw new Error("投稿結果を確認できません。同じ投稿を再開してください。");
+  }
+  return storeCompletedUpload(owner, job, id);
 }
 
 export function checkVideo(owner, grant, videoId) {
