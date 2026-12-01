@@ -8,6 +8,7 @@ const idle = () => {};
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const tick = () => new Promise(setImmediate);
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+const uploadedUrl = job => job?.projectId && job.videoId ? "https://www.youtube.com/watch?v=" + job.videoId : null;
 const viewer = { userRole: "owner", currentUserUid: "self", displayUserName: "監督", canUploadVideos: false };
 const video = (id, patch = {}) => ({ id, title: id, videoUrl: "https://youtu.be/abcdefghijk", tags: [{ id: "t", label: "得点", videoTime: 10, status: "shared", uid: "self", user: "監督" }], ...patch });
 const snap = (items) => ({ docs: items.map(({ id, ...value }) => ({ id, data: () => value })) });
@@ -16,7 +17,7 @@ function load(file, modules, prepare = (source) => source) {
     configFile: false, babelrc: false, plugins: ["@babel/plugin-transform-react-jsx", "@babel/plugin-transform-modules-commonjs"],
   }).code;
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, Map, Set, global: {}, console,
+  vm.runInNewContext(code, { module, exports: module.exports, Map, Set, AbortController, global: {}, console,
     setTimeout: () => 1, clearTimeout: idle, setInterval: () => 1, clearInterval: idle,
     require(name) { assert.ok(name in modules, `Unexpected import: ${name}`); return modules[name]; } });
   return module.exports;
@@ -202,16 +203,18 @@ for (const os of ["android", "ios"]) {
   });
 }
 
-function screenEnvironment(name, { role = "owner", registration = { status: "ready", byVideo: { a: [] }, retry: idle }, params = {}, os = "android", popupEnabled = true, adResult = async () => false, onAdBlock = idle, youtube = { canUpload: async () => false } } = {}) {
+function screenEnvironment(name, { role = "owner", registration = { status: "ready", byVideo: { a: [] }, retry: idle }, params = {}, os = "android", popupEnabled = true, adResult = async () => false, onAdBlock = idle, clipboard = {}, youtube = { canUpload: async () => false } } = {}) {
   const h = hooks(), navigationCalls = [], alerts = [], writes = [], historyRequests = [], adAttempts = [];
+  const projectLists = [];
   let focused = true, teamId = "team";
   const v = video("a", { tags: [{ id: "t", label: "得点", videoTime: 10, status: "private", uid: "self", user: "監督" }] });
   const props = { route: { params: { project: v, userRole: role, ...params } }, navigation: {
     navigate: (...args) => navigationCalls.push(args), setParams: value => Object.assign(props.route.params, value), goBack: idle,
-  }, currentUser: "監督", currentUserUid: "self", projects: [v], userProfiles: { self: { uid: "self", role } }, tagGroups: [], setProjects: idle };
+  }, currentUser: "監督", currentUserUid: "self", projects: [v], userProfiles: { self: { uid: "self", role } }, tagGroups: [],
+  setProjects: projects => projectLists.push(projects) };
   const modules = {
     react: h.react, "react-native": native(os, alerts), "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
-    "expo-av": { Video: "Video", ResizeMode: { CONTAIN: "contain" } }, "expo-clipboard": {},
+    "expo-av": { Video: "Video", ResizeMode: { CONTAIN: "contain" } }, "expo-clipboard": clipboard,
     "react-native-youtube-iframe": { __esModule: true, default: "YoutubePlayer" },
     "expo-screen-orientation": { unlockAsync: async () => {}, lockAsync: async () => {}, OrientationLock: {} },
     "@react-navigation/native": { CommonActions: {}, useIsFocused: () => focused, usePreventRemove: idle },
@@ -221,7 +224,7 @@ function screenEnvironment(name, { role = "owner", registration = { status: "rea
     "../utils/clipPlaybackTransition": require("../utils/clipPlaybackTransition"), "../utils/tacticalNotes": require("../utils/tacticalNotes"),
     "../utils/youtubePlaybackRateBridge": require("../utils/youtubePlaybackRateBridge"),
     "../components/YoutubeUploadPanel": { __esModule: true, default: "YoutubeUploadPanel" },
-    "../services/youtubeUploadService": youtube,
+    "../services/youtubeUploadService": { loadUploadRegistration: async () => null, getUploadedVideoUrl: uploadedUrl, ...youtube },
     "../hooks/useVideoViewingRegistration": { useVideoViewingRegistration: () => registration },
     "../hooks/useVideoPlaybackRate": load("src/hooks/useVideoPlaybackRate.js", { react: h.react }),
     "../services/historyDataService": { subscribeProjectsByIds: (_team, _ids, next) => { next([v]); return idle; }, subscribeHistoryDocument: (team, _name, id, next) => { historyRequests.push({ team, id, next }); return idle; } },
@@ -229,6 +232,7 @@ function screenEnvironment(name, { role = "owner", registration = { status: "rea
     "../components/GuideHelpLink": { __esModule: true, default: "GuideHelpLink" },
     "../components/VideoViewingRegistrationModal": { __esModule: true, default: "ViewingModal", ViewingProjectPicker: "ViewingPicker" },
     "../services/firestoreService": {
+      createProject: async (...args) => { writes.push({ kind: "video-create", args }); },
       updateProject: (...args) => { const d = deferred(); writes.push({ args, ...d }); return d.promise; },
       updateHighlightProject: (...args) => { const d = deferred(); writes.push({ kind: "viewing-update", args, ...d }); return d.promise; },
       deleteHighlightProject: (...args) => { const d = deferred(); writes.push({ kind: "viewing-delete", args, ...d }); return d.promise; },
@@ -240,15 +244,17 @@ function screenEnvironment(name, { role = "owner", registration = { status: "rea
     assert.ok(source.includes(flag));
     return source.replace(flag, "const POST_PUBLISH_VIEWING_PROMPT_ENABLED = false;");
   }).default;
-  h.mount(() => component(props)); return { h, props, navigationCalls, alerts, writes, historyRequests, adAttempts,
+  h.mount(() => component(props)); return { h, props, navigationCalls, alerts, writes, historyRequests, adAttempts, projectLists,
     setTeam(value) { teamId = value; h.render(); h.render(); },
     setFocused(value) { focused = value; h.render(); h.render(); }, render() { h.render(); return h.render(); } };
 }
 test("upload uses the current video name and requires audience, permission and final public confirmation", async () => {
-  const h = hooks(), sent = [];
+  const h = hooks(), sent = [], operations = [], records = [];
   let videoName = "";
   const service = {
     loadUpload: async (_owner, kind) => kind === "connection" ? { connection: "wrapped" } : null,
+    getUploadedVideoUrl: uploadedUrl, loadUploadRegistration: async () => null,
+    runUploadOperation: async (_owner, operation) => operation(),
     describeConnection: async () => ({ connection: "wrapped", channelId: "channel", title: "自分のチャンネル" }),
     inspectVideo: asset => asset,
     async startUpload(_owner, grant, source, metadata) {
@@ -262,7 +268,9 @@ test("upload uses the current video name and requires audience, permission and f
     "expo-image-picker": { VideoExportPreset: { Passthrough: 0 }, launchImageLibraryAsync: async () => ({
       assets: [{ uri: "file:///practice.mp4", name: "試合", size: 10, fileName: "試合.mp4" }],
     }) }, "../services/youtubeUploadService": service }).default;
-  h.mount(() => panel({ owner: { uid: "self", teamId: "team" }, draft: { title: videoName }, onBusy: idle }));
+  h.mount(() => panel({ owner: { uid: "self", teamId: "team" }, draft: { title: videoName }, allowed: true,
+    onOperationStart: operation => { operations.push(operation); return true; },
+    onJobLoaded: (...record) => records.push(record) }));
   const action = title => walk(h.tree, node => node.props?.title === title)[0]?.props;
   const press = async title => { const item = action(title); assert.ok(item && !item.disabled, title); await item.onPress(); h.render(); };
   await tick(); h.render();
@@ -289,8 +297,53 @@ test("upload uses the current video name and requires audience, permission and f
   assert.doesNotMatch(textOf(h.tree), /動画名を入力してください。/);
   assert.ok(walk(h.tree, node => textOf(node) === "秋季大会 決勝").length);
   assert.deepEqual(sent, []);
+  assert.deepEqual(operations, []);
   await press("公開で投稿する");
+  assert.deepEqual(operations, ["upload"]);
+  assert.deepEqual(records, [[null, "upload"]]);
   assert.deepEqual(sent, [["channel", "試合", "秋季大会 決勝", "public", true, false]]);
+});
+
+test("the upload panel pauses on background and publishes the still-resumable record", async () => {
+  const h = hooks(), operations = [], records = [];
+  const pending = { projectId: "stable-id", session: "session", channelId: "channel", title: "試合" };
+  let changeState, transferSignal;
+  const panel = load("src/components/YoutubeUploadPanel.js", { react: h.react, "expo-image-picker": {},
+    "expo-av": { Video: "Video" },
+    "react-native": { ...native("android"), AppState: { addEventListener: (_event, listener) => {
+      changeState = listener; return { remove: idle };
+    } } },
+    "../services/youtubeUploadService": {
+      getUploadedVideoUrl: uploadedUrl,
+      loadUpload: async (_owner, kind) => kind === "connection" ? { channelId: "channel" } : pending,
+      runUploadOperation: async (_owner, operation) => operation(),
+      loadUploadRegistration: async () => pending,
+      sendUpload: async (_owner, _grant, _job, signal) => {
+        transferSignal = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("送信を一時停止しました。")));
+        });
+      },
+    },
+  }).default;
+  h.mount(() => panel({ owner: { uid: "self", teamId: "team" }, draft: { title: "試合" }, allowed: true,
+    job: pending, interrupted: true,
+    onOperationStart: operation => { operations.push(operation); return true; },
+    onJobLoaded: (...record) => records.push(record) }));
+  await tick(); h.render();
+  const resume = () => walk(h.tree, node => node.props?.title === "同じ投稿を再開")[0].props;
+  const transfer = resume().onPress();
+  assert.deepEqual(operations, ["upload"]);
+  await tick(); h.render();
+  assert.equal(resume().disabled, true);
+  assert.equal(transferSignal.aborted, false);
+  changeState("background");
+  await transfer; h.render();
+  assert.equal(transferSignal.aborted, true);
+  assert.deepEqual(records, [[pending, "upload"]]);
+  assert.equal(resume().disabled, false);
+  assert.match(textOf(h.tree), /送信を一時停止しました。/);
+  h.unmount();
 });
 
 for (const os of ["android", "ios"]) {
@@ -322,6 +375,7 @@ for (const os of ["android", "ios"]) {
         draft: { title: "練習試合", type: "試合", participants: "team", tagGroupId: null } };
       const e = screenEnvironment("ProjectListScreen", { os, role, youtube: {
         canUpload: async () => true,
+        loadUploadRegistration: async () => job,
         async saveUploadedProject(owner, project) {
           const { title, type, participants, tagGroupId } = project;
           job.draft = { title, type, participants, tagGroupId };
@@ -335,8 +389,6 @@ for (const os of ["android", "ios"]) {
       const panel = () => walk(e.h.tree, node => node.type === "YoutubeUploadPanel")[0];
       const input = () => walk(e.h.tree, node => node.props?.placeholder === "https://youtu.be/...")[0];
       assert.equal(input().props.editable, canLimitAudience);
-      panel().props.onResult(job, false);
-      e.render();
       assert.equal(input().props.value, "https://www.youtube.com/watch?v=abcdefghijk");
       const name = () => walk(e.h.tree, node => node.props?.placeholder === "例: 秋季大会 決勝戦")[0];
       name().props.onChangeText("指導者用の映像");
@@ -348,7 +400,6 @@ for (const os of ["android", "ios"]) {
       await tick(); e.render();
       button(e.h, openLabel).onPress(); e.render();
       await tick(); e.render();
-      panel().props.onResult(job, true); e.render();
       assert.equal(name().props.value, "指導者用の映像");
       assert.equal(panel().props.draft.participants, audience);
       await button(e.h, "作成する").onPress(); e.render();
@@ -356,6 +407,124 @@ for (const os of ["android", "ios"]) {
       assert.equal(e.alerts.at(-1)[0], "成功");
     });
   }
+
+  test(os + ": ordinary create cannot save during YouTube start, interruption, restore or URL mismatch", async () => {
+    const reads = [], saves = [];
+    const pending = { projectId: "stable-id", session: "test-session", title: "練習試合",
+      draft: { title: "練習試合", type: "試合", participants: "team", tagGroupId: null } };
+    const completed = { ...pending, session: null, videoId: "abcdefghijk" };
+    const clipboard = { getStringAsync: async () => "https://youtu.be/other-video" };
+    const e = screenEnvironment("ProjectListScreen", { os, clipboard, youtube: {
+      canUpload: async () => true,
+      loadUploadRegistration() { const read = deferred(); reads.push(read); return read.promise; },
+      saveUploadedProject(owner, project) {
+        const save = deferred();
+        saves.push({ owner, project, ...save });
+        return save.promise;
+      },
+    } });
+    const panel = () => walk(e.h.tree, node => node.type === "YoutubeUploadPanel")[0].props;
+    const input = placeholder => walk(e.h.tree, node => node.props?.placeholder === placeholder)[0].props;
+    const formUrl = () => input("https://youtu.be/...");
+    const submit = (label = "作成する") => button(e.h, label);
+    const assertBlocked = async (label = "作成する") => {
+      const action = submit(label);
+      assert.equal(action.disabled, true);
+      assert.equal(action.accessibilityState.disabled, true);
+      await action.onPress();
+      assert.equal(e.projectLists.length, 0);
+      assert.equal(e.writes.length, 0);
+      assert.equal(saves.length, 0);
+    };
+
+    button(e.h, "新規追加").onPress(); e.render();
+    input("例: 秋季大会 決勝戦").onChangeText("練習試合"); e.render();
+    await assertBlocked("投稿記録を確認中…");
+    reads[0].resolve(null); await tick(); e.render();
+    const previouslyEnabled = submit();
+    assert.equal(previouslyEnabled.disabled, false);
+    const originalPanel = panel();
+    assert.equal(originalPanel.onOperationStart("upload"), true);
+    await previouslyEnabled.onPress();
+    e.render();
+    await assertBlocked("アップロード中…");
+    originalPanel.onJobLoaded(pending, "upload"); e.render();
+    await assertBlocked();
+
+    e.setFocused(false);
+    e.setFocused(true);
+    await assertBlocked("投稿記録を確認中…");
+    originalPanel.onJobLoaded(completed, "upload");
+    reads[1].reject(new Error("storage read failed")); await tick(); e.render();
+    await assertBlocked();
+    button(e.h, "投稿記録を再確認").onPress(); e.render();
+    await assertBlocked("投稿記録を確認中…");
+    reads[2].resolve(pending); await tick(); e.render();
+    assert.equal(panel().job.projectId, pending.projectId);
+    await assertBlocked();
+
+    formUrl().onChangeText("https://youtu.be/other-video"); e.render();
+    assert.equal(panel().onOperationStart("upload"), true);
+    panel().onJobLoaded(completed, "upload"); e.render();
+    assert.equal(e.alerts.at(-1)[0], "入力中のURLを置き換えますか？");
+    await assertBlocked();
+    panel().onApplyResult(completed);
+    e.alerts.at(-1)[2].find(option => option.text === "反映する").onPress(); e.render();
+    const readySubmit = submit();
+    formUrl().onChangeText(""); e.render();
+    await readySubmit.onPress(); // A stale tap must see the updated URL.
+    await assertBlocked();
+    formUrl().onChangeText(uploadedUrl(completed)); e.render();
+    if (os === "android") {
+      const beforePaste = submit();
+      await button(e.h, "貼り付け").onPress(); e.render();
+      await beforePaste.onPress();
+      await assertBlocked();
+      formUrl().onChangeText(uploadedUrl(completed)); e.render();
+    }
+
+    const first = submit().onPress();
+    await submit().onPress();
+    assert.equal(saves.length, 1);
+    saves[0].reject(new Error("offline")); await first; e.render();
+    const retry = submit().onPress();
+    await submit().onPress();
+    assert.equal(saves.length, 2);
+    for (const { owner, project } of saves) {
+      assert.deepEqual(plain(owner), { uid: "self", teamId: "team" });
+      assert.equal(project.id, pending.projectId);
+      assert.equal(project.videoUrl, uploadedUrl(completed));
+    }
+    saves[1].resolve(); await retry;
+    assert.equal(e.alerts.at(-1)[0], "成功");
+    assert.equal(e.projectLists.length, 0);
+    assert.equal(e.writes.length, 0);
+  });
+
+  test(os + ": explicitly discarding the YouTube record restores ordinary video creation", async () => {
+    const pending = { projectId: "stable-id", title: "練習試合",
+      draft: { title: "練習試合", type: "試合", participants: "team" } };
+    const e = screenEnvironment("ProjectListScreen", { os, youtube: {
+      canUpload: async () => false,
+      loadUploadRegistration: async () => pending,
+    } });
+    button(e.h, "新規追加").onPress(); e.render();
+    await tick(); e.render();
+    const panel = walk(e.h.tree, node => node.type === "YoutubeUploadPanel")[0].props;
+    assert.equal(panel.allowed, false);
+    assert.equal(button(e.h, "作成する").disabled, true);
+    assert.equal(panel.onOperationStart("clear"), true);
+    await button(e.h, "作成する").onPress();
+    assert.equal(e.writes.length, 0);
+    panel.onJobLoaded(null, "clear"); e.render();
+    assert.equal(button(e.h, "作成する").disabled, false);
+    await button(e.h, "作成する").onPress();
+    assert.equal(e.projectLists.length, 1);
+    assert.equal(e.writes.length, 1);
+    assert.equal(e.writes[0].args[1].title, pending.title);
+    assert.equal(e.writes[0].args[1].videoUrl, "");
+    assert.notEqual(e.writes[0].args[1].id, pending.projectId);
+  });
 }
 test("video list shows scoped counts, opens registration with selected sources, and handles cross-screen viewing", () => {
   const e = screenEnvironment("ProjectListScreen"), { h } = e;

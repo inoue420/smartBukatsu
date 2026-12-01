@@ -12,15 +12,22 @@ const owner = { uid: "self", teamId: "team" };
 const grant = { channelId: "channel", connection: "wrapped-test-credential" };
 
 function fixture() {
-  const local = new Map(), projects = new Map(), calls = [], chunks = [];
+  const local = new Map(), projects = new Map(), calls = [], chunks = [], writes = [];
   const state = { received: false, failResult: true, failSave: true, allowed: true };
   const storage = {
     async getItem(k) { return local.get(k) || null; },
     async setItem(k, v) {
+      if (state.failIntent && k.endsWith(',"intent"]')) throw new Error("local intent write failed");
       if (state.failResult && JSON.parse(v).videoId) { state.failResult = false; throw new Error("local disk"); }
       local.set(k, v);
     },
-    async removeItem(k) { local.delete(k); },
+    async removeItem(k) {
+      if (state.failCleanup && k.endsWith(',"job"]')) {
+        state.failCleanup = false;
+        throw new Error("local cleanup failed");
+      }
+      local.delete(k);
+    },
   };
   const modules = {
     "@react-native-async-storage/async-storage": storage, "expo-constants": {}, "expo-web-browser": {},
@@ -28,7 +35,11 @@ function fixture() {
     "firebase/functions": { httpsCallable: (_functions, name) => async data => {
       calls.push(data.action || name);
       if (name === "getYoutubeUploadAccess") return { data: { allowed: state.allowed } };
-      if (data.action === "start") return { data: { session: "wrapped-test-session" } };
+      if (data.action === "start") {
+        await state.waitForStart;
+        if (state.failStart) throw new Error("start response lost");
+        return { data: { session: "wrapped-test-session" } };
+      }
       if (data.action === "resume") return { data: { location: "https://example.test/upload", accessToken: "ephemeral" } };
       throw new Error("unexpected action");
     } },
@@ -37,7 +48,7 @@ function fixture() {
       runTransaction: async (_db, work) => {
         if (state.failSave) { state.failSave = false; throw new Error("offline"); }
         return work({ get: async ref => ({ exists: () => projects.has(ref.id), data: () => projects.get(ref.id) }),
-          set: (ref, data) => projects.set(ref.id, data) });
+          set: (ref, data) => { writes.push(ref.id); projects.set(ref.id, data); } });
       },
     },
     expo: { requireNativeModule: () => ({ FileSystemFile: class {
@@ -57,7 +68,7 @@ function fixture() {
   vm.runInNewContext(code, { module, exports: module.exports, require: name => {
     assert.ok(name in modules, name); return modules[name];
   }, setTimeout, URL });
-  return { api: module.exports, state, projects, local, calls, chunks };
+  return { api: module.exports, state, projects, local, calls, chunks, writes };
 }
 
 test("native client persists the session before transfer and recovers a lost local result and failed Firestore save", async () => {
@@ -87,6 +98,7 @@ test("native client persists the session before transfer and recovers a lost loc
   f.projects.get(project.id).tags = ["existing tag"];
   await api.saveUploadedProject(owner, project);
   assert.equal(f.projects.size, 1);
+  assert.deepEqual(f.writes, [project.id]);
   assert.deepEqual(f.projects.get(project.id).tags, ["existing tag"]);
   assert.equal(await api.loadUpload(owner, "job"), null);
 });
@@ -94,7 +106,76 @@ test("native client persists the session before transfer and recovers a lost loc
 test("a different signed-in user or revoked permission cannot save a recovered result", async () => {
   const f = fixture();
   f.state.allowed = false;
-  await assert.rejects(f.api.saveUploadedProject(owner, {}), /投稿権限/);
+  const project = { id: "fixed-id", videoUrl: "https://www.youtube.com/watch?v=abcdefghijk", createdBy: owner.uid };
+  await assert.rejects(f.api.saveUploadedProject(owner, project), /投稿権限/);
   await assert.rejects(f.api.canUpload({ ...owner, uid: "other" }), /ログイン状態/);
   assert.equal(f.projects.size, 0);
+});
+
+test("a failed start leaves a team-scoped intent, with no ready result and the same ID on retry", async () => {
+  const { api, state, local, calls } = fixture();
+  const source = api.inspectVideo({ uri: "file:///video.mp4", duration: 900 });
+  const metadata = { title: "試合", privacy: "unlisted" };
+  const draft = { title: "登録名" };
+  const start = pending => api.runUploadOperation(owner, () => api.startUpload(owner, grant, source, metadata, draft, pending));
+  let releaseStart;
+  state.waitForStart = new Promise(resolve => { releaseStart = resolve; });
+  state.failStart = true;
+  const started = start();
+  const failure = assert.rejects(started, /start response lost/);
+  let loaded = false;
+  const reading = api.loadUploadRegistration(owner).then(record => { loaded = true; return record; });
+  await new Promise(setImmediate);
+  assert.ok([...local.values()].some(raw => JSON.parse(raw).projectId === "fixed-id"));
+  assert.equal(loaded, false);
+  assert.equal(await api.loadUploadRegistration({ ...owner, teamId: "other" }), null);
+  await assert.rejects(api.loadUploadRegistration({ ...owner, uid: "other" }), /ログイン状態/);
+  await assert.rejects(start(), /前の操作/);
+  releaseStart();
+  await failure;
+  const intent = await reading;
+  assert.equal(intent.projectId, "fixed-id");
+  assert.equal(intent.session, undefined);
+  assert.equal(api.getUploadedVideoUrl(intent), null);
+  state.failStart = false;
+  const resumed = await start(intent);
+  assert.equal(resumed.projectId, intent.projectId);
+  assert.equal((await api.loadUploadRegistration(owner)).session, "wrapped-test-session");
+  assert.equal(await api.loadUpload(owner, "intent"), null);
+  assert.equal(calls.filter(action => action === "start").length, 2);
+  await api.runUploadOperation(owner, () => api.discardUploadRegistration(owner));
+  assert.equal(await api.loadUploadRegistration(owner), null);
+});
+
+test("an intent write failure blocks the form in this session and never contacts YouTube", async () => {
+  const { api, state, calls } = fixture();
+  state.failIntent = true;
+  await assert.rejects(api.startUpload(owner, grant, {}, { title: "試合" }, {}), /local intent write failed/);
+  assert.equal((await api.loadUploadRegistration(owner)).projectId, "fixed-id");
+  assert.deepEqual(calls, []);
+  await api.discardUploadRegistration(owner);
+  assert.equal(await api.loadUploadRegistration(owner), null);
+});
+
+test("only a matching completed record can create a project, and cleanup retry does not write twice", async () => {
+  const { api, state, projects, writes } = fixture();
+  state.failSave = false;
+  state.failResult = false;
+  const project = { id: "fixed-id", title: "試合", videoUrl: "https://www.youtube.com/watch?v=abcdefghijk", createdBy: owner.uid };
+  await assert.rejects(api.saveUploadedProject(owner, project), /投稿記録が見つかりません/);
+  await api.storeUpload(owner, "job", { projectId: project.id, session: "pending" });
+  await assert.rejects(api.saveUploadedProject(owner, project), /一致しません/);
+  await api.storeUpload(owner, "job", { projectId: project.id, videoId: "abcdefghijk" });
+  await assert.rejects(api.saveUploadedProject(owner, { ...project, videoUrl: "https://youtu.be/zzzzzzzzzzz" }), /一致しません/);
+  await assert.rejects(api.saveUploadedProject(owner, { ...project, id: "unrelated-id" }), /一致しません/);
+  assert.equal(projects.size, 0);
+
+  state.failCleanup = true;
+  await assert.rejects(api.saveUploadedProject(owner, project), /local cleanup failed/);
+  assert.deepEqual(writes, [project.id]);
+  assert.equal(projects.get(project.id).videoUrl, project.videoUrl);
+  assert.equal((await api.loadUploadRegistration(owner)).projectId, project.id);
+  await api.saveUploadedProject(owner, project);
+  assert.equal(await api.loadUploadRegistration(owner), null);
+  assert.deepEqual(writes, [project.id]);
 });

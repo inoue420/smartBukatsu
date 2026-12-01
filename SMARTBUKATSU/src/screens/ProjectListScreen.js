@@ -35,7 +35,7 @@ import { subscribeHistoryDocument, subscribeProjectsByIds } from "../services/hi
 import HistoryLoadingControls from "../components/HistoryLoadingControls";
 import GuideHelpLink from "../components/GuideHelpLink";
 import YoutubeUploadPanel, { YoutubeConnectionControl } from "../components/YoutubeUploadPanel";
-import { canUpload, saveUploadedProject } from "../services/youtubeUploadService";
+import { canUpload, getUploadedVideoUrl, loadUploadRegistration, saveUploadedProject } from "../services/youtubeUploadService";
 import VideoViewingRegistrationModal, { ViewingProjectPicker } from "../components/VideoViewingRegistrationModal";
 import { useVideoViewingRegistration } from "../hooks/useVideoViewingRegistration";
 import { useVideoPlaybackRate } from "../hooks/useVideoPlaybackRate";
@@ -1034,24 +1034,53 @@ const ProjectListScreen = ({
       animated: false,
     });
   }, []);
-  const [title, setTitle] = useState("");
+  const [title, setTitleValue] = useState("");
+  const titleRef = useRef("");
+  const setTitle = (name) => {
+    titleRef.current = name;
+    setTitleValue(name);
+  };
   const [type, setType] = useState("試合");
   const [participants, setParticipants] = useState("team");
-  const [videoUrl, setVideoUrl] = useState("");
+  const [videoUrl, setVideoUrlValue] = useState("");
+  const videoUrlRef = useRef("");
+  const setVideoUrl = (url) => {
+    videoUrlRef.current = url;
+    setVideoUrlValue(url);
+  };
   const [selectedTagGroupId, setSelectedTagGroupId] = useState(
     DEFAULT_TAG_GROUP_ID,
   );
   const [editTagGroupId, setEditTagGroupId] = useState(DEFAULT_TAG_GROUP_ID);
   const [isSaving, setIsSaving] = useState(false);
-  const [uploadBusy, setUploadBusy] = useState(false);
-  const [uploadResult, setUploadResult] = useState(null);
+  const [uploadRegistration, setUploadRegistration] = useState(null);
+  // A submit tap can arrive before React renders the disabled state.
+  const uploadRegistrationRef = useRef(null);
   const [allowedUploadIdentity, setAllowedUploadIdentity] = useState(null);
   const savingUpload = useRef(false);
   const uploadOwner = useMemo(() => ({ uid: user?.uid, teamId: activeTeamId }), [user?.uid, activeTeamId]);
   const uploadIdentity = JSON.stringify([user?.uid, activeTeamId, userRole]);
-  const latestUploadIdentity = useRef(uploadIdentity);
-  latestUploadIdentity.current = uploadIdentity;
+  const uploadForm = useMemo(() => isModalVisible && focused ? {} : null,
+    [isModalVisible, focused, uploadIdentity, canCreateProject]);
+  const currentUploadForm = useRef(null);
+  currentUploadForm.current = uploadForm;
+  const needsUploadCheck = Platform.OS !== "web" && !!uploadOwner.uid && !!uploadOwner.teamId;
   const youtubeAllowed = focused && allowedUploadIdentity === uploadIdentity;
+  const youtubeAllowedRef = useRef(false);
+  youtubeAllowedRef.current = youtubeAllowed;
+  const initialUploadPhase = needsUploadCheck ? "loading" : "idle";
+  const registrationPhase = (registration) => registration?.form === uploadForm
+    ? registration.phase : initialUploadPhase;
+  const uploadPhase = registrationPhase(uploadRegistration);
+  const uploadJob = uploadRegistration?.form === uploadForm ? uploadRegistration.job : null;
+  const uploadBusy = uploadPhase === "uploading" || uploadPhase === "clearing";
+  const canSubmitRegistration = (registration, url) => {
+    if (!uploadForm || currentUploadForm.current !== uploadForm || savingUpload.current) return false;
+    const phase = registrationPhase(registration);
+    if (phase === "idle") return canCreateProject;
+    return phase === "completed" && youtubeAllowedRef.current && getUploadedVideoUrl(registration.job) === url.trim();
+  };
+  const createDisabled = isSaving || !canSubmitRegistration(uploadRegistration, videoUrl);
   useEffect(() => {
     let active = true;
     setAllowedUploadIdentity(null);
@@ -1069,43 +1098,84 @@ const ProjectListScreen = ({
     previousFormAccess.current = { owner: uploadOwner, userRole, canCreateProject };
     if (previous.owner === uploadOwner && previous.userRole === userRole &&
         previous.canCreateProject === canCreateProject) return;
-    if (previous.owner !== uploadOwner || !canCreateProject || uploadResult || uploadBusy) {
-      setIsModalVisible(false);
+    if (previous.owner !== uploadOwner || !canCreateProject || uploadRegistrationRef.current?.job ||
+        uploadRegistrationRef.current?.phase === "uploading" || uploadRegistrationRef.current?.phase === "clearing") {
+      closeCreateProjectModal();
     }
-    setUploadResult(null);
-    setUploadBusy(false);
-  }, [uploadOwner, userRole, canCreateProject, uploadResult, uploadBusy]);
-  useEffect(() => {
-    if (!focused) setUploadBusy(false);
-  }, [focused]);
+  }, [uploadOwner, userRole, canCreateProject]);
 
-  const receiveUpload = (job, restore) => {
-    if (latestUploadIdentity.current !== uploadIdentity) return;
-    const url = "https://www.youtube.com/watch?v=" + job.videoId;
+  function updateUploadRegistration(phase, job = null) {
+    if (!uploadForm || currentUploadForm.current !== uploadForm) return false;
+    const registration = { form: uploadForm, phase, job };
+    uploadRegistrationRef.current = registration;
+    setUploadRegistration(registration);
+    return true;
+  }
+
+  function restoreUploadDraft(draft) {
+    if (!draft || titleRef.current || videoUrlRef.current) return;
+    setTitle(draft.title ?? "");
+    setType(draft.type ?? "試合");
+    setParticipants(draft.participants ?? "team");
+    setSelectedTagGroupId(draft.tagGroupId ?? DEFAULT_TAG_GROUP_ID);
+  }
+
+  function receiveUpload(job, restore, offerReplace = false) {
+    const url = getUploadedVideoUrl(job);
+    if (!url || currentUploadForm.current !== uploadForm ||
+        uploadRegistrationRef.current?.job?.projectId !== job.projectId) return;
     const apply = () => {
-      if (latestUploadIdentity.current !== uploadIdentity) return;
+      const registration = uploadRegistrationRef.current;
+      if (currentUploadForm.current !== uploadForm || savingUpload.current || registration?.phase !== "completed" ||
+          registration.job.projectId !== job.projectId || getUploadedVideoUrl(registration.job) !== url) return;
+      if (restore) restoreUploadDraft(job.draft);
       setVideoUrl(url);
-      setUploadResult({ identity: uploadIdentity, url, projectId: job.projectId });
-      setTitle(current => current || job.draft.title || job.title);
-      if (restore && !title && !videoUrl) {
-        setType(job.draft.type);
-        setParticipants(job.draft.participants);
-        setSelectedTagGroupId(job.draft.tagGroupId ?? DEFAULT_TAG_GROUP_ID);
-      }
+      if (!titleRef.current) setTitle(job.draft?.title || job.title || "");
     };
-    if (videoUrl.trim() && videoUrl.trim() !== url) {
-      if (!restore) Alert.alert("入力中のURLを置き換えますか？", url, [
+    if (videoUrlRef.current.trim() && videoUrlRef.current.trim() !== url) {
+      if (offerReplace) Alert.alert("入力中のURLを置き換えますか？", url, [
         { text: "戻る", style: "cancel" }, { text: "反映する", onPress: apply },
       ]);
     } else apply();
-  };
-  const restoreUploadDraft = (draft) => {
-    if (latestUploadIdentity.current !== uploadIdentity || title || videoUrl) return;
-    setTitle(draft.title);
-    setType(draft.type);
-    setParticipants(draft.participants);
-    setSelectedTagGroupId(draft.tagGroupId);
-  };
+  }
+
+  function acceptUploadRegistration(job, operation) {
+    const previous = uploadRegistrationRef.current?.job;
+    const url = getUploadedVideoUrl(job);
+    const interrupted = Boolean(job) || operation === "upload";
+    const phase = url ? "completed" : interrupted ? "interrupted" : "idle";
+    if (!updateUploadRegistration(phase, job)) return;
+    if (url) {
+      receiveUpload(job, !operation, operation === "upload");
+    } else if (!operation) {
+      restoreUploadDraft(job?.draft);
+    } else if (operation === "clear" && !job && getUploadedVideoUrl(previous) === videoUrlRef.current.trim()) {
+      setVideoUrl("");
+    }
+  }
+
+  async function refreshUploadRegistration() {
+    const registration = uploadRegistrationRef.current;
+    if (registration?.form === uploadForm && registration.phase !== "error") return;
+    if (!needsUploadCheck || !updateUploadRegistration("loading")) return;
+    try {
+      acceptUploadRegistration(await loadUploadRegistration(uploadOwner));
+    } catch {
+      updateUploadRegistration("error");
+    }
+  }
+
+  useEffect(() => {
+    if (uploadForm) refreshUploadRegistration();
+  }, [uploadForm, needsUploadCheck]);
+
+  function startUploadOperation(operation) {
+    const registration = uploadRegistrationRef.current;
+    const phase = registrationPhase(registration);
+    if (savingUpload.current || !["idle", "interrupted", "completed"].includes(phase)) return false;
+    if (operation === "upload" && (!youtubeAllowedRef.current || phase === "completed")) return false;
+    return updateUploadRegistration(operation === "upload" ? "uploading" : "clearing", registration?.job);
+  }
 
   const [isHighlightProjectModalVisible, setIsHighlightProjectModalVisible] =
     useState(false);
@@ -1115,8 +1185,7 @@ const ProjectListScreen = ({
     useState(false);
 
   const handleOpenCreateProjectModal = () => {
-    setUploadResult(null);
-    setUploadBusy(false);
+    if (currentUploadForm.current) return;
     setTitle("");
     setType("試合");
     setParticipants("team");
@@ -1125,9 +1194,23 @@ const ProjectListScreen = ({
     setIsModalVisible(true);
   };
 
+  function closeCreateProjectModal() {
+    currentUploadForm.current = null;
+    setIsModalVisible(false);
+  }
+
+  function requestCloseCreateProjectModal() {
+    const phase = registrationPhase(uploadRegistrationRef.current);
+    if (currentUploadForm.current === uploadForm && !savingUpload.current &&
+        phase !== "uploading" && phase !== "clearing") closeCreateProjectModal();
+  }
+
   const handlePasteVideoUrl = async () => {
+    if (!uploadForm || savingUpload.current || uploadBusy) return;
     try {
       const clipboardText = (await ExpoClipboard.getStringAsync()).trim();
+      if (currentUploadForm.current !== uploadForm || savingUpload.current ||
+          ["uploading", "clearing"].includes(registrationPhase(uploadRegistrationRef.current))) return;
       if (!clipboardText) {
         Alert.alert(
           "貼り付けできませんでした",
@@ -1147,25 +1230,25 @@ const ProjectListScreen = ({
   };
 
   const handleCreateProject = async () => {
-    if (uploadBusy || savingUpload.current) return;
-    if (title.trim() === "") {
+    const registration = uploadRegistrationRef.current;
+    const currentUrl = videoUrlRef.current.trim();
+    if (!canSubmitRegistration(registration, currentUrl)) return;
+    const projectTitle = titleRef.current.trim();
+    if (!projectTitle) {
       return Alert.alert("エラー", "動画名を入力してください。");
     }
 
     const realUid = user?.uid || currentUser || "local_user";
 
     const tagGroupFields = buildTagGroupProjectFields(selectedTagGroupId);
-    const fromUpload = uploadResult?.identity === uploadIdentity && uploadResult.url === videoUrl.trim();
-    if (!canCreateProject && !(fromUpload && youtubeAllowed)) {
-      return Alert.alert("動画登録", "自分のYouTube投稿を取得してから作成してください。");
-    }
+    const fromUpload = registrationPhase(registration) === "completed";
 
     const newProject = {
-      id: fromUpload ? uploadResult.projectId : "proj_" + Date.now().toString(),
-      title: title.trim(),
+      id: fromUpload ? registration.job.projectId : "proj_" + Date.now().toString(),
+      title: projectTitle,
       type: type,
       participants: participants,
-      videoUrl: videoUrl.trim(),
+      videoUrl: currentUrl,
       date: new Date().toLocaleDateString("ja-JP"),
       status: "active",
       tags: [],
@@ -1181,7 +1264,7 @@ const ProjectListScreen = ({
       try {
         await saveUploadedProject(uploadOwner, newProject);
       } catch {
-        if (latestUploadIdentity.current === uploadIdentity) {
+        if (currentUploadForm.current === uploadForm) {
           Alert.alert("アプリへの保存を確認できません", "YouTubeへの投稿は完了しています。入力内容を確認して「作成する」で保存を再試行してください。");
         }
         return;
@@ -1189,10 +1272,9 @@ const ProjectListScreen = ({
         savingUpload.current = false;
         setIsSaving(false);
       }
-      if (latestUploadIdentity.current !== uploadIdentity) return;
-      setUploadResult(null);
+      if (currentUploadForm.current !== uploadForm) return;
     } else setProjects([newProject, ...projects]);
-    setIsModalVisible(false);
+    closeCreateProjectModal();
     setTitle("");
     setType("試合");
     setParticipants("team");
@@ -2384,7 +2466,7 @@ const ProjectListScreen = ({
 
       {/* プロジェクト作成モーダル */}
       <Modal visible={isModalVisible} transparent={true} animationType="slide"
-        onRequestClose={() => { if (!uploadBusy && !isSaving) setIsModalVisible(false); }}>
+        onRequestClose={requestCloseCreateProjectModal}>
         <KeyboardAvoidingView
           // Measure the full modal so centering the form cannot affect keyboard avoidance.
           enabled={Platform.OS === "android"}
@@ -2522,7 +2604,7 @@ const ProjectListScreen = ({
                     <TouchableOpacity
                       style={styles.pasteVideoUrlBtn}
                       onPress={handlePasteVideoUrl}
-                      disabled={isSaving}
+                      disabled={isSaving || uploadBusy}
                       accessibilityRole="button"
                       accessibilityLabel="コピーした動画URLを貼り付け"
                     >
@@ -2540,28 +2622,46 @@ const ProjectListScreen = ({
                   onFocus={scrollCreateVideoUrlIntoView}
                   autoCapitalize="none"
                 />
-                {isModalVisible && youtubeAllowed && !isSaving && (
+                {uploadForm && uploadPhase !== "loading" && uploadPhase !== "error" &&
+                    (youtubeAllowed || uploadJob || uploadPhase === "interrupted" || uploadBusy) && (
                   <YoutubeUploadPanel key={uploadIdentity} owner={uploadOwner}
                     draft={{ title, type, participants, tagGroupId: selectedTagGroupId }}
-                    onRestoreDraft={restoreUploadDraft} onResult={receiveUpload} onBusy={setUploadBusy} onClear={() => setUploadResult(null)} />
+                    job={uploadJob} interrupted={uploadPhase === "interrupted"} allowed={youtubeAllowed} locked={isSaving}
+                    onOperationStart={startUploadOperation} onJobLoaded={acceptUploadRegistration}
+                    onJobLoadError={() => updateUploadRegistration("error")}
+                    onApplyResult={(job) => receiveUpload(job, false, true)} />
+                )}
+                {uploadForm && uploadPhase === "error" && (
+                  <>
+                    <Text accessibilityLiveRegion="polite">端末の投稿記録を確認できませんでした。</Text>
+                    <TouchableOpacity style={styles.pasteVideoUrlBtn} accessibilityRole="button" onPress={refreshUploadRegistration}>
+                      <Text style={styles.pasteVideoUrlBtnText}>投稿記録を再確認</Text>
+                    </TouchableOpacity>
+                  </>
+                )}
+                {uploadPhase === "completed" && getUploadedVideoUrl(uploadJob) !== videoUrl.trim() && (
+                  <Text accessibilityLiveRegion="polite">「取得済みURLを入力欄に反映」で投稿した動画のURLを戻してください。</Text>
                 )}
               </View>
 
               <View style={styles.modalButtons}>
                 <TouchableOpacity
                   style={styles.cancelBtn}
-                  onPress={() => setIsModalVisible(false)}
+                  onPress={requestCloseCreateProjectModal}
                   disabled={isSaving || uploadBusy}
                 >
                   <Text style={styles.cancelBtnText}>キャンセル</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
-                  style={[styles.submitBtn, isSaving && { opacity: 0.7 }]}
+                  style={[styles.submitBtn, createDisabled && { opacity: 0.5 }]}
                   onPress={handleCreateProject}
-                  disabled={isSaving || uploadBusy || (!canCreateProject && !uploadResult)}
+                  disabled={createDisabled}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: createDisabled, busy: isSaving || uploadBusy || uploadPhase === "loading" }}
                 >
                   <Text style={styles.submitBtnText}>
-                    {isSaving ? "保存中..." : "作成する"}
+                    {isSaving ? "保存中..." : uploadPhase === "uploading" ? "アップロード中…" :
+                      uploadPhase === "loading" ? "投稿記録を確認中…" : "作成する"}
                   </Text>
                 </TouchableOpacity>
               </View>
