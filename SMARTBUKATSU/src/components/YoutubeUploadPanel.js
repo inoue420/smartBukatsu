@@ -3,6 +3,7 @@ import { Alert, AppState, Linking, StyleSheet, Text, TextInput, TouchableOpacity
 import * as ImagePicker from "expo-image-picker";
 import { ResizeMode, Video } from "expo-av";
 import { checkVideo, connectYoutube, describeConnection, discardUploadRegistration, disconnectYoutube,
+  getBackgroundUploadModule,
   getUploadedVideoUrl, inspectVideo, loadUpload, loadUploadRegistration, runUploadOperation, sendUpload,
   startUpload } from "../services/youtubeUploadService";
 
@@ -46,6 +47,7 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
   const key = JSON.stringify([owner.uid, owner.teamId]);
   const live = useRef(false);
   const abort = useRef(null);
+  const backgroundTransfer = useRef(false);
   const callbacks = useRef({});
   callbacks.current = { onOperationStart, onJobLoaded, onJobLoadError, onApplyResult };
   const [ready, setReady] = useState(false);
@@ -65,6 +67,7 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
   const [review, setReview] = useState(false);
   const [message, setMessage] = useState("");
   const [progress, setProgress] = useState(null);
+  const [confirmedBytes, setConfirmedBytes] = useState(null);
   let recordMessage;
   if (complete) recordMessage = "YouTube投稿済み。アプリへの登録は下の作成ボタンで確定します。";
   else if (!allowed) recordMessage = "投稿権限を確認できません。投稿記録を閉じるとURL入力に戻れます。";
@@ -80,9 +83,26 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
     }).catch(() => { if (current) setMessage("端末のGoogle連携情報を確認できません。"); })
       .finally(() => { if (current) setReady(true); });
     const subscription = AppState.addEventListener("change", state => {
-      if (state === "background") abort.current?.abort();
+      if (state === "background" && !backgroundTransfer.current) abort.current?.abort();
     });
-    return () => { current = false; live.current = false; abort.current?.abort(); subscription.remove(); };
+    const native = getBackgroundUploadModule?.();
+    const completion = native?.getCompletedVideo ? native.addListener("onUploadResult", async ({ projectId }) => {
+      try {
+        const saved = await loadUploadRegistration(owner);
+        if (current && saved?.projectId === projectId && getUploadedVideoUrl(saved)) {
+          callbacks.current.onJobLoaded(saved);
+        }
+      } catch {
+        if (current) callbacks.current.onJobLoadError();
+      }
+    }) : null;
+    return () => {
+      current = false;
+      live.current = false;
+      abort.current?.abort();
+      subscription.remove();
+      completion?.remove();
+    };
   }, [key]);
   useEffect(() => {
     if (!allowed || !showPanel || !grant || grant.channelId) return undefined;
@@ -161,11 +181,19 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
         throw new Error("端末の投稿記録が変わりました。内容を確認してから続けてください。");
       }
       if (getUploadedVideoUrl(saved)) return saved;
+      const native = getBackgroundUploadModule?.();
+      backgroundTransfer.current = !!native;
+      setConfirmedBytes(null);
       setProgress(0);
       return await sendUpload(owner, grant, saved, controller.signal,
-        ratio => { if (live.current) setProgress(Math.floor(ratio * 100)); }, check);
+        (ratio, received) => {
+          if (!live.current) return;
+          setProgress(Math.floor(ratio * 100));
+          if (received != null) setConfirmedBytes(received);
+        }, check, native);
     } finally {
       abort.current = null;
+      backgroundTransfer.current = false;
       if (live.current) setProgress(null);
     }
   }
@@ -234,6 +262,7 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
       {progress !== null && <><Text>送信中　{progress}%</Text><Button title="一時停止" onPress={() => abort.current?.abort()} /></>}
     </>}
     {!!message && <Text accessibilityLiveRegion="polite">{message}</Text>}
+    {confirmedBytes !== null && <Text>転送開始時にYouTubeが受信済みのデータ　{confirmedBytes} B</Text>}
   </View>;
 }
 
