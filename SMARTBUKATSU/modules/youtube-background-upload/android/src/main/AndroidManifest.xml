@@ -1,4 +1,3 @@
-<!-- The Android prototype is available in debug development-client builds. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

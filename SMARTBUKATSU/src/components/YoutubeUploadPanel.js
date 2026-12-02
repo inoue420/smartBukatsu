@@ -3,7 +3,7 @@ import { Alert, AppState, Linking, StyleSheet, Text, TextInput, TouchableOpacity
 import * as ImagePicker from "expo-image-picker";
 import { ResizeMode, Video } from "expo-av";
 import { checkVideo, connectYoutube, describeConnection, discardUploadRegistration, disconnectYoutube,
-  getBackgroundUploadPrototype,
+  getBackgroundUploadModule,
   getUploadedVideoUrl, inspectVideo, loadUpload, loadUploadRegistration, runUploadOperation, sendUpload,
   startUpload } from "../services/youtubeUploadService";
 
@@ -85,7 +85,7 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
     const subscription = AppState.addEventListener("change", state => {
       if (state === "background" && !backgroundTransfer.current) abort.current?.abort();
     });
-    const native = getBackgroundUploadPrototype?.();
+    const native = getBackgroundUploadModule?.();
     const completion = native?.getCompletedVideo ? native.addListener("onUploadResult", async ({ projectId }) => {
       try {
         const saved = await loadUploadRegistration(owner);
@@ -181,8 +181,8 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
         throw new Error("端末の投稿記録が変わりました。内容を確認してから続けてください。");
       }
       if (getUploadedVideoUrl(saved)) return saved;
-      const prototype = getBackgroundUploadPrototype?.();
-      backgroundTransfer.current = !!prototype;
+      const native = getBackgroundUploadModule?.();
+      backgroundTransfer.current = !!native;
       setConfirmedBytes(null);
       setProgress(0);
       return await sendUpload(owner, grant, saved, controller.signal,
@@ -190,7 +190,7 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
           if (!live.current) return;
           setProgress(Math.floor(ratio * 100));
           if (received != null) setConfirmedBytes(received);
-        }, check, prototype);
+        }, check, native);
     } finally {
       abort.current = null;
       backgroundTransfer.current = false;

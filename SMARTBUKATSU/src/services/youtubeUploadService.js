@@ -64,7 +64,7 @@ export async function loadUploadRegistration(owner) {
   while (uploadOperations.has(key)) {
     await uploadOperations.get(key).catch(() => {});
   }
-  const native = getBackgroundUploadPrototype();
+  const native = getBackgroundUploadModule();
   const read = async () => {
     const [job, intent] = await Promise.all([loadUpload(owner, "job"), loadUpload(owner, "intent")]);
     account(owner);
@@ -80,7 +80,7 @@ export async function loadUploadRegistration(owner) {
 
 export async function discardUploadRegistration(owner) {
   account(owner);
-  const native = getBackgroundUploadPrototype();
+  const native = getBackgroundUploadModule();
   const job = native?.clearCompletedVideo ? await loadUpload(owner, "job") : null;
   await storeUpload(owner, "intent", null);
   await storeUpload(owner, "job", null);
@@ -176,9 +176,8 @@ export async function startUpload(owner, grant, source, metadata, draft, pending
   return job;
 }
 
-export function getBackgroundUploadPrototype() {
-  if (Constants.expoConfig?.scheme !== "smartbukatsu-dev") return null;
-  return requireOptionalNativeModule("YoutubeBackgroundUpload");
+export function getBackgroundUploadModule() {
+  return requireOptionalNativeModule?.("YoutubeBackgroundUpload") ?? null;
 }
 
 // Native code handles interrupted requests while the UI is suspended. A new
@@ -246,7 +245,8 @@ async function sendWithBackgroundPermit(owner, grant, job, signal, progress, che
     }).catch(() => {});
   }, 1000);
   try {
-    progress(offset / source.size, offset);
+    const confirmedBytes = Constants.expoConfig?.scheme === "smartbukatsu-dev" ? offset : undefined;
+    progress(offset / source.size, confirmedBytes);
     if (native.sendForProject) {
       return await native.sendForProject(job.projectId, source.uri, location, accessToken,
         source.mime, offset, source.size, deadline);
@@ -301,9 +301,9 @@ async function sendForegroundUpload(owner, grant, job, signal, progress, check) 
   }
 }
 
-export async function sendUpload(owner, grant, job, signal, progress, check, prototype) {
-  const id = prototype
-    ? await sendBackgroundUpload(owner, grant, job, signal, progress, check, prototype)
+export async function sendUpload(owner, grant, job, signal, progress, check, native) {
+  const id = native
+    ? await sendBackgroundUpload(owner, grant, job, signal, progress, check, native)
     : await sendForegroundUpload(owner, grant, job, signal, progress, check);
   if (!validVideoId(id)) {
     throw new Error("投稿結果を確認できません。同じ投稿を再開してください。");
