@@ -40,6 +40,7 @@ import VideoViewingRegistrationModal, { ViewingProjectPicker } from "../componen
 import { useVideoViewingRegistration } from "../hooks/useVideoViewingRegistration";
 import { useVideoPlaybackRate } from "../hooks/useVideoPlaybackRate";
 import { YOUTUBE_PLAYBACK_RATE_BRIDGE } from "../utils/youtubePlaybackRateBridge";
+import { inspectVideoUrl } from "../utils/videoUrl";
 import { canManageViewingProject, hasViewingTags, viewingPermissions } from "../utils/videoViewingGuidance";
 import { canReadNotes, noteClipKey, toggleNoteClipSelection, buildNoteClips, buildNotePlaybackClips } from "../utils/tacticalNotes";
 import {
@@ -697,14 +698,7 @@ const ProjectListScreen = ({
     }
   }, [currentClip, isLandscape, isSideUiVisible]);
 
-  const extractYoutubeId = (url) => {
-    if (!url) return null;
-    const regExp =
-      /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|live\/|watch\?v=|&v=)([^#&?]*).*/;
-    const match = url.match(regExp);
-    return match && match[2].length === 11 ? match[2] : null;
-  };
-  const ytId = currentClip ? extractYoutubeId(currentClip.url) : null;
+  const ytId = inspectVideoUrl(currentClip?.url)?.youtubeVideoId ?? null;
   const playbackSourceKey = ytId || currentClip?.url || "";
   const playbackSpeed = useVideoPlaybackRate({
     sourceKey: playbackSourceKey,
@@ -1054,6 +1048,8 @@ const ProjectListScreen = ({
   const [editTagGroupId, setEditTagGroupId] = useState(DEFAULT_TAG_GROUP_ID);
   const [isSaving, setIsSaving] = useState(false);
   const [uploadRegistration, setUploadRegistration] = useState(null);
+  const [selectedUploadForm, setSelectedUploadForm] = useState(null);
+  const selectedUploadFormRef = useRef(null);
   // A submit tap can arrive before React renders the disabled state.
   const uploadRegistrationRef = useRef(null);
   const [allowedUploadIdentity, setAllowedUploadIdentity] = useState(null);
@@ -1074,13 +1070,22 @@ const ProjectListScreen = ({
   const uploadPhase = registrationPhase(uploadRegistration);
   const uploadJob = uploadRegistration?.form === uploadForm ? uploadRegistration.job : null;
   const uploadBusy = uploadPhase === "uploading" || uploadPhase === "clearing";
-  const canSubmitRegistration = (registration, url) => {
+  const canSubmitRegistration = (registration, selectedForm, name, url) => {
     if (!uploadForm || currentUploadForm.current !== uploadForm || savingUpload.current) return false;
+    if (!name.trim() || !url) return false;
     const phase = registrationPhase(registration);
-    if (phase === "idle") return canCreateProject;
-    return phase === "completed" && youtubeAllowedRef.current && getUploadedVideoUrl(registration.job) === url.trim();
+    if (phase === "completed") return youtubeAllowedRef.current && getUploadedVideoUrl(registration.job) === url;
+    return phase === "idle" && selectedForm !== uploadForm && canCreateProject && inspectVideoUrl(url)?.canRegister === true;
   };
-  const createDisabled = isSaving || !canSubmitRegistration(uploadRegistration, videoUrl);
+  const createDisabled = isSaving || !canSubmitRegistration(uploadRegistration, selectedUploadForm, title, videoUrl.trim());
+  const needsUploadResult = selectedUploadForm === uploadForm && uploadPhase === "idle";
+  let createHint = "";
+  if (createDisabled && !isSaving && (uploadPhase === "idle" || uploadPhase === "completed")) {
+    if (!title.trim()) createHint = "動画名を入力してください。";
+    else if (needsUploadResult) createHint = "選んだ動画をYouTubeに投稿すると作成できます。";
+    else if (uploadPhase === "idle" && canCreateProject) createHint = videoUrl.trim()
+      ? "有効な動画URLを入力してください。" : "動画URLを入力してください。";
+  }
   useEffect(() => {
     let active = true;
     setAllowedUploadIdentity(null);
@@ -1196,7 +1201,15 @@ const ProjectListScreen = ({
 
   function closeCreateProjectModal() {
     currentUploadForm.current = null;
+    selectedUploadFormRef.current = null;
+    setSelectedUploadForm(null);
     setIsModalVisible(false);
+  }
+
+  function handleUploadSelection(hasVideo) {
+    if (!uploadForm || currentUploadForm.current !== uploadForm) return;
+    selectedUploadFormRef.current = hasVideo ? uploadForm : null;
+    setSelectedUploadForm(selectedUploadFormRef.current);
   }
 
   function requestCloseCreateProjectModal() {
@@ -1232,11 +1245,8 @@ const ProjectListScreen = ({
   const handleCreateProject = async () => {
     const registration = uploadRegistrationRef.current;
     const currentUrl = videoUrlRef.current.trim();
-    if (!canSubmitRegistration(registration, currentUrl)) return;
     const projectTitle = titleRef.current.trim();
-    if (!projectTitle) {
-      return Alert.alert("エラー", "動画名を入力してください。");
-    }
+    if (!canSubmitRegistration(registration, selectedUploadFormRef.current, projectTitle, currentUrl)) return;
 
     const realUid = user?.uid || currentUser || "local_user";
 
@@ -2629,6 +2639,7 @@ const ProjectListScreen = ({
                     job={uploadJob} interrupted={uploadPhase === "interrupted"} allowed={youtubeAllowed} locked={isSaving}
                     onOperationStart={startUploadOperation} onJobLoaded={acceptUploadRegistration}
                     onJobLoadError={() => updateUploadRegistration("error")}
+                    onSelectionChange={handleUploadSelection}
                     onApplyResult={(job) => receiveUpload(job, false, true)} />
                 )}
                 {uploadForm && uploadPhase === "error" && (
@@ -2644,6 +2655,7 @@ const ProjectListScreen = ({
                 )}
               </View>
 
+              {!!createHint && <Text accessibilityLiveRegion="polite">{createHint}</Text>}
               <View style={styles.modalButtons}>
                 <TouchableOpacity
                   style={styles.cancelBtn}

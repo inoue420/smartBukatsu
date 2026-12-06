@@ -3,6 +3,7 @@ import Constants from "expo-constants";
 import { requireNativeModule, requireOptionalNativeModule } from "expo";
 import { fetch as nativeFetch } from "expo/fetch";
 import * as WebBrowser from "expo-web-browser";
+import { Platform } from "react-native";
 import { collection, doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import { httpsCallable } from "firebase/functions";
 import { auth, cloudFunctions, db } from "../firebase";
@@ -13,6 +14,14 @@ const access = httpsCallable(cloudFunctions, "getYoutubeUploadAccess");
 const storageKey = (owner, kind) => "youtubeUpload:" + JSON.stringify([owner.uid, kind === "connection" ? null : owner.teamId, kind]);
 const uploadOperations = new Map();
 const unsavedIntents = new Map();
+// On SDK 54, Android FileSystemFileHandle converts the remaining length to Int before reading.
+const ANDROID_FOREGROUND_READ_LIMIT = 0x7fffffff;
+
+function checkAndroidForegroundReadSize(bytes) {
+  if (Platform.OS === "android" && bytes > ANDROID_FOREGROUND_READ_LIMIT) {
+    throw new Error("このアプリ環境では大容量動画を直接送信できません。対応するSMARTBUKATSUアプリを使うか、YouTubeに投稿してから動画URLを登録してください。");
+  }
+}
 
 function account(owner) {
   if (!owner.uid || auth.currentUser?.uid !== owner.uid) throw new Error("ログイン状態が変わりました。");
@@ -146,11 +155,14 @@ function localFile(uri) {
 export function inspectVideo(asset) {
   const file = localFile(asset.uri);
   const size = file.size;
-  if (!file.exists || !size || size > 1024 ** 3 || !asset.duration || asset.duration > 900000) {
-    throw new Error("長さを確認できる15分以内・1 GiB以下の動画を選んでください。");
+  if (!file.exists || !Number.isSafeInteger(size) || size <= 0 ||
+      !Number.isFinite(asset.duration) || asset.duration <= 0) {
+    throw new Error("長さと容量を確認できる動画を選んでください。");
   }
+  if (!getBackgroundUploadModule()) checkAndroidForegroundReadSize(size);
   const mime = asset.mimeType || (/\.mov$/i.test(asset.uri) ? "video/quicktime" : "video/mp4");
-  return { uri: asset.uri, name: asset.fileName || "選択した動画", mime, size, modified: file.modificationTime };
+  return { uri: asset.uri, name: asset.fileName || "選択した動画", mime, size,
+    duration: asset.duration, modified: file.modificationTime };
 }
 
 export async function startUpload(owner, grant, source, metadata, draft, pending) {
@@ -282,6 +294,7 @@ async function sendForegroundUpload(owner, grant, job, signal, progress, check) 
         if (signal.aborted) throw new Error("送信を一時停止しました。");
       },
       read(offset, length) {
+        checkAndroidForegroundReadSize(job.source.size - offset);
         if (!handle) {
           const file = localFile(job.source.uri);
           if (!file.exists || file.size !== job.source.size || file.modificationTime !== job.source.modified) {

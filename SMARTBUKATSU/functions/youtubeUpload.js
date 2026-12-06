@@ -4,7 +4,12 @@ const GOOGLE_TOKEN = "https://oauth2.googleapis.com/token";
 const YOUTUBE = "https://www.googleapis.com/youtube/v3/";
 const SCOPES = ["youtube.upload", "youtube.readonly"].map(name => "https://www.googleapis.com/auth/" + name);
 const SCHEMES = new Set(["smartbukatsu", "smartbukatsu-dev"]);
-const MAX_BYTES = 1024 ** 3;
+const OWN_CHANNEL = YOUTUBE + "channels?part=snippet,status&mine=true";
+
+function channelInfo(channel) {
+  return { channelId: channel.id, title: channel.snippet.title,
+    longUploadsStatus: channel.status?.longUploadsStatus ?? "longUploadsUnspecified" };
+}
 
 function uploadMetadata(input) {
   if (!input || typeof input.title !== "string" || !input.title.trim() ||
@@ -13,7 +18,7 @@ function uploadMetadata(input) {
       !["unlisted", "private", "public"].includes(input.privacy) ||
       typeof input.kids !== "boolean" || input.accepted !== true ||
       (input.privacy === "public" && input.publicConfirmed !== true) ||
-      !Number.isSafeInteger(input.size) || input.size < 1 || input.size > MAX_BYTES ||
+      !Number.isSafeInteger(input.size) || input.size < 1 ||
       !/^video\/[a-z0-9.+-]{1,64}$/i.test(input.mime || "")) return null;
   return {
     snippet: { title: input.title.trim(), description: input.description, categoryId: "17" },
@@ -121,13 +126,13 @@ function createYoutubeUpload({ access, HttpsError, settings, http = fetch }) {
       if (!grant.refresh_token || !SCOPES.every(scope => (grant.scope || "").split(" ").includes(scope))) {
         fail("failed-precondition", "投稿とチャンネル確認の両方の権限を許可してください。");
       }
-      const result = await (await google(YOUTUBE + "channels?part=snippet&mine=true", { headers: bearer(grant.access_token) })).json();
+      const result = await (await google(OWN_CHANNEL, { headers: bearer(grant.access_token) })).json();
       const channel = result.items?.[0];
       if (!channel?.id || result.items.length !== 1) fail("failed-precondition", "投稿するYouTubeチャンネルを1件選択してください。");
       if (data.requiredChannelId && data.requiredChannelId !== channel.id) {
         fail("failed-precondition", "再開する動画を投稿した元のチャンネルを選んでください。");
       }
-      return { channelId: channel.id, title: channel.snippet.title,
+      return { ...channelInfo(channel),
         connection: box("connection").seal({ refresh: grant.refresh_token, channelId: channel.id }) };
     }
     const connection = unpack("connection", data.connection);
@@ -149,10 +154,10 @@ function createYoutubeUpload({ access, HttpsError, settings, http = fetch }) {
     const grant = await token({ refresh_token: connection.refresh, grant_type: "refresh_token" });
     const headers = bearer(grant.access_token);
     if (action === "channel") {
-      const channels = await (await google(YOUTUBE + "channels?part=snippet&mine=true", { headers })).json();
+      const channels = await (await google(OWN_CHANNEL, { headers })).json();
       const channel = channels.items?.find(item => item.id === connection.channelId);
       if (!channel) fail("failed-precondition", "チャンネルを確認できません。再連携してください。");
-      return { channelId: channel.id, title: channel.snippet.title };
+      return channelInfo(channel);
     }
     if (action === "status") {
       if (!/^[\w-]{11}$/.test(data.videoId || "")) fail("invalid-argument", "動画IDが不正です。");

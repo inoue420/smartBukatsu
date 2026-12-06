@@ -22,6 +22,7 @@ import GuideHelpLink from "../components/GuideHelpLink";
 import VideoViewingRegistrationModal, { ViewingProjectPicker } from "../components/VideoViewingRegistrationModal";
 import { useVideoViewingRegistration } from "../hooks/useVideoViewingRegistration";
 import { hasViewingTags, viewingPermissions } from "../utils/videoViewingGuidance";
+import { inspectVideoUrl } from "../utils/videoUrl";
 import { usePreventRemove, useIsFocused } from "@react-navigation/native";
 import { subscribeProjectsByIds } from "../services/historyDataService";
 import { Video, ResizeMode } from "expo-av";
@@ -352,14 +353,6 @@ const ProjectDetailScreen = ({
     });
   });
 
-  const extractYoutubeId = (url) => {
-    if (!url) return null;
-    const regExp =
-      /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|live\/|watch\?v=|&v=)([^#&?]*).*/;
-    const match = url.match(regExp);
-    return match && match[2].length === 11 ? match[2] : null;
-  };
-
   useEffect(() => {
     const updatedProject = projects?.find((p) => p.id === routeProject?.id);
     if (updatedProject) {
@@ -380,7 +373,7 @@ const ProjectDetailScreen = ({
   useEffect(() => {
     if (projectVideoUrl) {
       const url = projectVideoUrl.trim();
-      const extractedId = extractYoutubeId(url);
+      const extractedId = inspectVideoUrl(url)?.youtubeVideoId;
       if (extractedId) {
         setYoutubeVideoId(extractedId);
         setVideoUri(null);
