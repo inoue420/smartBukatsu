@@ -36,6 +36,10 @@ import { reorderTeamGrades } from "../services/gradeOrderService";
 import MedicalSafetyNotice from "../components/MedicalSafetyNotice";
 import { auth, db } from "../firebase";
 import { memberGrades } from "../../functions/workspaceAudience";
+import {
+  MAX_ABSENCE_DEADLINE_HOURS_BEFORE_START,
+  isAbsenceDeadlineHours,
+} from "../../functions/absenceDeadline";
 import { createMemberProfiles, mergeMemberIdentity } from "../utils/memberProfiles";
 import { doc, getDoc, updateDoc } from "firebase/firestore";
 
@@ -161,7 +165,8 @@ const SettingsScreen = ({
   setAlertThresholds,
   userProfiles = {},
   absenceDeadlineDaysBefore = 3,
-  setAbsenceDeadlineDaysBefore,
+  absenceDeadlineHoursBeforeStart = 0,
+  absenceDeadlineReady = false,
   absenceDetailsVisible = true,
   setAbsenceDetailsVisible,
   dailyReportCommentsEnabled = false,
@@ -507,7 +512,13 @@ const SettingsScreen = ({
   const [absenceDeadlineDraft, setAbsenceDeadlineDraft] = useState(
     String(absenceDeadlineDaysBefore),
   );
+  const [absenceDeadlineHoursDraft, setAbsenceDeadlineHoursDraft] = useState(
+    String(absenceDeadlineHoursBeforeStart),
+  );
+  const isSameDayAbsenceDeadline = /^0+$/.test(absenceDeadlineDraft.trim());
+  const absenceDeadlineSaveRef = useRef(null);
   const [isSavingAbsenceDeadline, setIsSavingAbsenceDeadline] = useState(false);
+  const [isSavingAbsenceDetails, setIsSavingAbsenceDetails] = useState(false);
   const [absenceDetailsVisibleDraft, setAbsenceDetailsVisibleDraft] = useState(
     absenceDetailsVisible,
   );
@@ -548,7 +559,13 @@ const SettingsScreen = ({
 
   useEffect(() => {
     setAbsenceDeadlineDraft(String(absenceDeadlineDaysBefore));
-  }, [absenceDeadlineDaysBefore]);
+    setAbsenceDeadlineHoursDraft(String(absenceDeadlineHoursBeforeStart));
+  }, [calendarSettingsScope, absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart]);
+
+  useEffect(() => {
+    setIsSavingAbsenceDeadline(false);
+    return () => { absenceDeadlineSaveRef.current = null; };
+  }, [calendarSettingsScope]);
 
   useEffect(() => {
     setAbsenceDetailsVisibleDraft(absenceDetailsVisible);
@@ -1282,7 +1299,8 @@ const SettingsScreen = ({
   };
 
   const handleSaveAbsenceDeadline = async () => {
-    if (!isStaffOrAbove || !activeTeamId || isSavingAbsenceDeadline) return;
+    if (!isStaffOrAbove || !activeTeamId || !absenceDeadlineReady ||
+        isSavingAbsenceDetails || absenceDeadlineSaveRef.current) return;
 
     const trimmedValue = absenceDeadlineDraft.trim();
     const nextValue = Number(trimmedValue);
@@ -1296,29 +1314,45 @@ const SettingsScreen = ({
       return;
     }
 
+    const trimmedHours = absenceDeadlineHoursDraft.trim();
+    const hours = Number(trimmedHours);
+    if (nextValue === 0 && (!/^\d+$/.test(trimmedHours) || !isAbsenceDeadlineHours(hours))) {
+      Alert.alert("入力エラー", `0～${MAX_ABSENCE_DEADLINE_HOURS_BEFORE_START}の整数を入力してください。`);
+      return;
+    }
+
+    const request = { scope: calendarSettingsScope };
+    absenceDeadlineSaveRef.current = request;
     setIsSavingAbsenceDeadline(true);
     try {
       await updateDoc(doc(db, "teams", activeTeamId), {
         absenceDeadlineDaysBefore: nextValue,
+        ...(nextValue === 0 && { absenceDeadlineHoursBeforeStart: hours }),
       });
+      if (absenceDeadlineSaveRef.current !== request || calendarSettingsScopeRef.current !== request.scope) return;
       setAbsenceDeadlineDraft(String(nextValue));
-      setAbsenceDeadlineDaysBefore?.(nextValue);
+      if (nextValue === 0) setAbsenceDeadlineHoursDraft(String(hours));
+      else setAbsenceDeadlineHoursDraft(String(absenceDeadlineHoursBeforeStart));
       Alert.alert(
         "保存完了",
         nextValue === 0
-          ? "不参加連絡は予定日の開始時刻から送信できなくなります。"
+          ? `不参加連絡は${hours === 0 ? "予定の開始時刻" : `予定開始の${hours}時間前`}で締め切ります。終日・開始時刻未設定の予定は当日午前0時が締切です。`
           : "不参加連絡は予定日の" +
             nextValue +
             "日前の午前0時から送信できなくなります。",
       );
     } catch (error) {
+      if (absenceDeadlineSaveRef.current !== request || calendarSettingsScopeRef.current !== request.scope) return;
       console.log("不参加連絡期限の保存エラー:", error);
       Alert.alert(
         "エラー",
         "不参加連絡期限を保存できませんでした。権限と通信状態を確認してください。",
       );
     } finally {
-      setIsSavingAbsenceDeadline(false);
+      if (absenceDeadlineSaveRef.current === request) {
+        absenceDeadlineSaveRef.current = null;
+        setIsSavingAbsenceDeadline(false);
+      }
     }
   };
 
@@ -1365,9 +1399,9 @@ const SettingsScreen = ({
   };
 
   const handleSaveAbsenceDetailsVisibility = async () => {
-    if (!isStaffOrAbove || !activeTeamId || isSavingAbsenceDeadline) return;
+    if (!isStaffOrAbove || !activeTeamId || isSavingAbsenceDetails || absenceDeadlineSaveRef.current) return;
 
-    setIsSavingAbsenceDeadline(true);
+    setIsSavingAbsenceDetails(true);
     try {
       await updateDoc(doc(db, "teams", activeTeamId), {
         absenceDetailsVisible: absenceDetailsVisibleDraft,
@@ -1386,7 +1420,7 @@ const SettingsScreen = ({
         "不参加者詳細の表示設定を保存できませんでした。権限と通信状態を確認してください。",
       );
     } finally {
-      setIsSavingAbsenceDeadline(false);
+      setIsSavingAbsenceDetails(false);
     }
   };
 
@@ -2086,7 +2120,7 @@ const SettingsScreen = ({
                 title="📅 不参加連絡期限"
               >
                 <Text style={styles.subText}>
-                  予定日の何日前から不参加連絡を送信できなくするか設定します。0日は予定の開始時刻から送信不可です。
+                  1日以上は、予定日から指定した日数だけ前の午前0時に締め切ります。0日は予定の開始時刻を基準に設定できます。
                 </Text>
                 <Text style={styles.label}>送信を締め切る日数（0～365日）</Text>
                 <TextInput
@@ -2096,15 +2130,36 @@ const SettingsScreen = ({
                   keyboardType="number-pad"
                   inputMode="numeric"
                   maxLength={3}
+                  editable={absenceDeadlineReady && !isSavingAbsenceDeadline}
+                  accessibilityLabel="送信を締め切る日数"
                   placeholder="3"
                 />
+                {isSameDayAbsenceDeadline && (
+                  <>
+                    <Text style={styles.label}>
+                      予定開始の何時間前に締め切るか（0～{MAX_ABSENCE_DEADLINE_HOURS_BEFORE_START}時間）
+                    </Text>
+                    <TextInput
+                      style={styles.input}
+                      value={absenceDeadlineHoursDraft}
+                      onChangeText={setAbsenceDeadlineHoursDraft}
+                      keyboardType="number-pad"
+                      inputMode="numeric"
+                      editable={absenceDeadlineReady && !isSavingAbsenceDeadline}
+                      accessibilityLabel="予定開始から締切までの時間"
+                    />
+                    <Text style={styles.subText}>
+                      0時間は開始時刻が締切です。終日・開始時刻未設定の予定は当日午前0時に締め切ります。
+                    </Text>
+                  </>
+                )}
                 <TouchableOpacity
                   style={[
                     styles.saveBtn,
-                    isSavingAbsenceDeadline && { opacity: 0.7 },
+                    (!absenceDeadlineReady || isSavingAbsenceDeadline || isSavingAbsenceDetails) && { opacity: 0.7 },
                   ]}
                   onPress={handleSaveAbsenceDeadline}
-                  disabled={isSavingAbsenceDeadline}
+                  disabled={!absenceDeadlineReady || isSavingAbsenceDeadline || isSavingAbsenceDetails}
                 >
                   {isSavingAbsenceDeadline ? (
                     <ActivityIndicator color="#fff" />
@@ -2122,7 +2177,7 @@ const SettingsScreen = ({
                   <Switch
                     value={absenceDetailsVisibleDraft}
                     onValueChange={setAbsenceDetailsVisibleDraft}
-                    disabled={isSavingAbsenceDeadline}
+                    disabled={isSavingAbsenceDetails || isSavingAbsenceDeadline}
                     trackColor={{ false: "#d9d9d9", true: "#3498db" }}
                   />
                 </View>
@@ -2130,12 +2185,12 @@ const SettingsScreen = ({
                   style={[
                     styles.saveBtn,
                     { backgroundColor: "#3498db", marginTop: 12 },
-                    isSavingAbsenceDeadline && { opacity: 0.7 },
+                    (isSavingAbsenceDetails || isSavingAbsenceDeadline) && { opacity: 0.7 },
                   ]}
                   onPress={handleSaveAbsenceDetailsVisibility}
-                  disabled={isSavingAbsenceDeadline}
+                  disabled={isSavingAbsenceDetails || isSavingAbsenceDeadline}
                 >
-                  {isSavingAbsenceDeadline ? (
+                  {isSavingAbsenceDetails ? (
                     <ActivityIndicator color="#fff" />
                   ) : (
                     <Text style={styles.saveBtnText}>不参加者詳細の表示設定を保存</Text>

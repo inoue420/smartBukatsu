@@ -30,6 +30,7 @@ import { httpsCallable } from "firebase/functions";
 
 import { useAuth } from "../AuthContext";
 import { memberGrades } from "../../functions/workspaceAudience";
+import { absenceDeadline } from "../../functions/absenceDeadline";
 import ZoomableImage from "../components/ZoomableImage";
 import { cloudFunctions } from "../firebase";
 import {
@@ -249,48 +250,14 @@ const normalizeAbsenceCommentDate = (dateValue) => {
   return `${year}-${month}-${day}`;
 };
 
-const getLocalDateStart = (dateStr) => {
-  const normalized = normalizeDate(dateStr);
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(normalized);
-  if (!match) return null;
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const date = new Date(year, month - 1, day);
-  if (
-    date.getFullYear() !== year ||
-    date.getMonth() !== month - 1 ||
-    date.getDate() !== day
-  ) {
-    return null;
-  }
-  date.setHours(0, 0, 0, 0);
-  return date;
-};
-
-const isAbsenceDeadlineReached = (dateStr, daysBefore, startTime = "") => {
-  const eventDate = getLocalDateStart(dateStr);
-  if (!eventDate) return false;
-
-  const normalizedDays = Number(daysBefore);
-  const safeDays =
-    Number.isInteger(normalizedDays) &&
-    normalizedDays >= 0 &&
-    normalizedDays <= 365
-      ? normalizedDays
-      : 3;
-  const deadline = new Date(eventDate);
-  deadline.setDate(deadline.getDate() - safeDays);
-
-  if (safeDays === 0 && /^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)) {
-    const [hours, minutes] = startTime.split(":").map(Number);
-    deadline.setHours(hours, minutes, 0, 0);
-  }
-
-  const today = new Date();
-  return today >= deadline;
-};
+const absenceDeadlineFormatter = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo",
+  month: "long",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
 
 const getDatesInRange = (startDate, endDate) => {
   const dates = [];
@@ -513,6 +480,7 @@ const CalendarScreen = ({
   userProfiles = {},
   isOffline = false,
   absenceDeadlineDaysBefore = 3,
+  absenceDeadlineHoursBeforeStart = 0,
   absenceDetailsVisible = true,
 }) => {
   const {
@@ -547,13 +515,6 @@ const CalendarScreen = ({
   const linkedChildren = [...registeredChildren, ...(currentUserProfile.manualChildren || [])
     .map((child) => ({ childId: child.id, name: child.name, role: "manual", selectionKey: `manual:${child.id}` }))];
   const canSubmitAbsence = userRole !== "alumni" && Boolean(resolvedUserRole) && (userRole !== "guardian" || linkedChildren.length > 0);
-  const configuredAbsenceDeadlineDays = Number(absenceDeadlineDaysBefore);
-  const safeAbsenceDeadlineDays =
-    Number.isInteger(configuredAbsenceDeadlineDays) &&
-    configuredAbsenceDeadlineDays >= 0 &&
-    configuredAbsenceDeadlineDays <= 365
-      ? configuredAbsenceDeadlineDays
-      : 3;
 
   const [selectedDate, setSelectedDate] = useState(
     new Date().toISOString().split("T")[0],
@@ -602,6 +563,7 @@ const CalendarScreen = ({
   );
   const [selectedAbsenceEvent, setSelectedAbsenceEvent] = useState(null);
   const [absenceModalMode, setAbsenceModalMode] = useState(null);
+  const [elapsedAbsenceDeadline, setElapsedAbsenceDeadline] = useState(null);
   const [absenceCommentText, setAbsenceCommentText] = useState("");
   const [absenceTargetKey, setAbsenceTargetKey] = useState("");
   const absenceRequestPending = useRef(false);
@@ -974,12 +936,26 @@ const CalendarScreen = ({
   const getAbsenceComments = (event) =>
     Array.isArray(event?.absenceComments) ? event.absenceComments : [];
 
-  const isActiveAbsenceDeadlineReached = isAbsenceDeadlineReached(
-    selectedDate,
-    safeAbsenceDeadlineDays,
-    (activeAbsenceEvent?.timeSchedules?.[selectedDate]?.isAllDay ?? activeAbsenceEvent?.isAllDay)
-      ? "" : activeAbsenceEvent?.timeSchedules?.[selectedDate]?.start || activeAbsenceEvent?.startTime || "",
-  );
+  const activeAbsenceDeadline = activeAbsenceEvent
+    ? absenceDeadline(activeAbsenceEvent, selectedDate, absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart)
+    : NaN;
+  const absenceDeadlineLabel = Number.isFinite(activeAbsenceDeadline)
+    ? absenceDeadlineFormatter.format(activeAbsenceDeadline)
+    : "";
+  const isActiveAbsenceDeadlineReached = elapsedAbsenceDeadline === activeAbsenceDeadline ||
+    Date.now() >= activeAbsenceDeadline;
+
+  useEffect(() => {
+    if (absenceModalMode !== "report" || !Number.isFinite(activeAbsenceDeadline)) return;
+    let timer;
+    function checkDeadline() {
+      const remaining = activeAbsenceDeadline - Date.now();
+      if (remaining <= 0) setElapsedAbsenceDeadline(activeAbsenceDeadline);
+      else timer = setTimeout(checkDeadline, Math.min(remaining, 2147483647));
+    }
+    checkDeadline();
+    return () => clearTimeout(timer);
+  }, [absenceModalMode, activeAbsenceDeadline]);
 
   const canCancelAbsenceComment = (comment) => !!user?.uid && (userRole === "guardian"
     ? linkedChildren.some((child) => comment?.childId ? child.childId === comment.childId : child.uid === comment?.uid)
@@ -1837,12 +1813,11 @@ const CalendarScreen = ({
       Alert.alert("対象の選択", "不参加連絡をする子供を選んでください。");
       return;
     }
-    if (isActiveAbsenceDeadlineReached) {
+    if (Date.now() >= activeAbsenceDeadline) {
+      setElapsedAbsenceDeadline(activeAbsenceDeadline);
       Alert.alert(
         "受付期限終了",
-        "この予定の不参加連絡は、予定日の" +
-          safeAbsenceDeadlineDays +
-          "日前に締め切られました。",
+        `不参加連絡の受付は${absenceDeadlineLabel}（日本時間）に終了しました。`,
       );
       return;
     }
@@ -2689,6 +2664,11 @@ const CalendarScreen = ({
                   {selectedDate.replace(/-/g, "/")}
                 </Text>
               )}
+              {absenceModalMode === "report" && !!absenceDeadlineLabel && (
+                <Text style={styles.modalSubTitle}>
+                  受付締切 {absenceDeadlineLabel}（日本時間）
+                </Text>
+              )}
             </View>
             <ScrollView
               showsVerticalScrollIndicator={false}
@@ -2747,9 +2727,7 @@ const CalendarScreen = ({
                   {isActiveAbsenceDeadlineReached ? (
                     <View style={styles.absenceDeadlineNotice}>
                       <Text style={styles.absenceDeadlineNoticeText}>
-                        この予定の新しい不参加連絡は、予定日の
-                        {safeAbsenceDeadlineDays}
-                        日前に締め切られました。登録済みの連絡は確認・取り消しできます。
+                        不参加連絡の受付は終了しました。登録済みの連絡は確認・取り消しできます。
                       </Text>
                     </View>
                   ) : (

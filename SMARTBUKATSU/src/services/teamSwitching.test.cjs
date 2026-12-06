@@ -109,14 +109,20 @@ function appHarness() {
   for (const match of fs.readFileSync(file, "utf8").matchAll(/from\s+["']([^"']+)["']/g)) modules[match[1]] ||= { __esModule: true, default: match[1] };
   const { AppContent } = load(file, modules, "\nexport { AppContent };\n"); h.mount(AppContent);
   const props = name => h.find(node => node.type === "Screen" && node.props.name === name).children[0]({}).props;
-  return { h, calls, gate, home: () => props("WorkspaceHome"), roster: () => props("Roster"), update(values) { auth = { ...auth, ...values }; h.update(); } };
+  return { h, calls, gate, home: () => props("WorkspaceHome"), roster: () => props("Roster"),
+    calendar: () => props("Calendar"), settings: () => props("Settings"),
+    update(values) { auth = { ...auth, ...values }; h.update(); } };
 }
 test("A -> B -> A resumes legacy data for absent settings and ignores old team callbacks", () => {
   const a = appHarness(), { h, calls, gate } = a;
   const teamA = calls.find(sub => sub.name === "TeamData"), membersA = calls.find(sub => sub.name === "TeamMembers");
-  teamA.args[1]({ name: "A", grades: ["A grade"], positions: ["A position"] });
+  teamA.args[1]({ name: "A", grades: ["A grade"], positions: ["A position"],
+    absenceDeadlineDaysBefore: 0, absenceDeadlineHoursBeforeStart: 6 });
   membersA.args[1]([{ uid: "member", name: "Member A", role: "admin" }]); h.render();
   assert.equal(a.home().teamName, "A"); assert.equal(a.home().clubMembers.length, 1);
+  assert.equal(a.settings().absenceDeadlineReady, true);
+  assert.equal(a.calendar().absenceDeadlineDaysBefore, 0);
+  assert.equal(a.calendar().absenceDeadlineHoursBeforeStart, 6);
   assert.ok(h.find(node => node.props?.accessibilityRole === "progressbar"));
   assert.equal(calls.filter(sub => sub.name === "WorkspacePosts").length, 0);
   gate.calls[0].emit(true, false); gate.calls[0].emit(false); h.render();
@@ -129,10 +135,14 @@ test("A -> B -> A resumes legacy data for absent settings and ignores old team c
   assert.equal(a.home().posts.length, 0); assert.equal(a.home().dailyReports.length, 0); assert.equal(a.home().clubMembers.length, 0);
   assert.notEqual(a.home().teamName, "A");
   assert.equal(a.roster().grades[0], "1年生"); assert.equal(a.roster().positions[0], "GK");
-  teamA.args[1]({ name: "late A" }); membersA.args[1]([{ uid: "a", name: "Late A" }]);
+  assert.equal(a.settings().absenceDeadlineReady, false);
+  teamA.args[1]({ name: "late A", absenceDeadlineDaysBefore: 0, absenceDeadlineHoursBeforeStart: 6 });
+  membersA.args[1]([{ uid: "a", name: "Late A" }]);
   postsA.args[2]([{ id: "late-a-post" }]); reportsA.args[2]([{ id: "late-a-report" }]); h.render();
   assert.notEqual(a.home().teamName, "late A"); assert.equal(a.home().posts.length, 0); assert.equal(a.home().clubMembers.length, 0);
   calls.findLast(sub => sub.name === "TeamData").args[1]({ name: "B" }); h.render();
+  assert.equal(a.settings().absenceDeadlineReady, true);
+  assert.equal(a.calendar().absenceDeadlineHoursBeforeStart, 0);
   gate.calls.at(-1).emit(true); gate.calls.at(-1).emit(false); h.render();
   assert.ok(calls.some(sub => sub.name === "WorkspacePosts" && sub.args[0] === "b"));
   assert.equal(a.home().teamName, "B");

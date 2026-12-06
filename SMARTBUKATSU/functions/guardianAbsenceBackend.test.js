@@ -17,6 +17,20 @@ test("same-day deadline uses the selected day's schedule, including all-day over
   event.timeSchedules["2099-01-10"].isAllDay = true;
   assert.equal(absenceDeadline(event, "2099-01-10", 0), Date.parse("2099-01-10T00:00:00+09:00"));
 });
+test("hour offsets apply to timed same-day schedules and may cross JST midnight", () => {
+  const date = "2099-01-10";
+  const event = { startTime: "18:30", timeSchedules: { [date]: { start: "05:00" } } };
+  assert.equal(absenceDeadline(event, date, 0, 6), Date.parse("2099-01-09T23:00:00+09:00"));
+  assert.equal(absenceDeadline(event, date, 0, 0), Date.parse("2099-01-10T05:00:00+09:00"));
+  assert.equal(absenceDeadline(event, date, 2, 6), Date.parse("2099-01-08T00:00:00+09:00"));
+  for (const value of [undefined, null, -1, 1.5, 7, "2"]) {
+    assert.equal(absenceDeadline(event, date, 0, value), Date.parse("2099-01-10T05:00:00+09:00"));
+  }
+  for (const untimed of [{}, { startTime: "25:00" }, { ...event, isAllDay: true }]) {
+    assert.equal(absenceDeadline(untimed, date, 0, 6), Date.parse("2099-01-10T00:00:00+09:00"));
+  }
+  assert.equal(absenceDeadline({ startTime: "00:00" }, date, 0, 2), Date.parse("2099-01-09T22:00:00+09:00"));
+});
 test("invalid or unauthenticated requests fail before any database operation", async () => {
   const backend = createGuardianAbsenceBackend({ firestore: {}, FieldValue: {}, HttpsError });
   for (const method of ["setChildren", "submit", "cancel"]) {
