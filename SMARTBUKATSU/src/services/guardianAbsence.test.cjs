@@ -32,6 +32,8 @@ function renderHarness() {
 }
 function screenHarness(screen = "CalendarScreen", changes = {}, overrides = {}, os = "android") {
   const h = renderHarness(), alerts = [], writes = [];
+  let clock = Date.now;
+  class ScreenDate extends Date { static now() { return clock(); } }
   const profiles = { Parent: { uid: "parent", name: "Parent", role: "guardian", childUids: ["child", "sibling"] },
     Child: { uid: "child", name: "Same name", role: "member" }, Sibling: { uid: "sibling", name: "Same name", role: "captain" },
     Staff: { uid: "staff", name: "Staff", role: "staff" }, Owner: { uid: "owner", name: "Owner", role: "owner" },
@@ -57,13 +59,16 @@ function screenHarness(screen = "CalendarScreen", changes = {}, overrides = {}, 
     "../hooks/useHistoryData": { useHistoryData: () => ({ items: [], busy: false }) },
     "../utils/historyLoading": require("../utils/historyLoading"), "../utils/medicalScale": require("../utils/medicalScale"),
     "../../functions/workspaceAudience": require("../../functions/workspaceAudience"),
+    "../../functions/absenceDeadline": require("../../functions/absenceDeadline"),
     "../services/firestoreService": services,
     "../services/calendarAttachmentService": { getActiveCalendarAttachments: () => [] },
     "../services/dailyReportAttachmentService": { getActiveDailyReportAttachments: () => [] },
     "../firebase": { auth: { currentUser: { uid: props.currentUserUid } }, db: "synthetic" },
-    "firebase/firestore": { doc: (...args) => args, getDoc: async () => ({ exists: () => false }) },
+    "firebase/firestore": { doc: (...args) => args, getDoc: async () => ({ exists: () => false }),
+      updateDoc: async (...args) => { writes.push(["update", ...args]); } },
     "../ads/AdManager": { useAds: () => ({ diagnostics: {} }) }, "../ads/adSettings": require("../ads/adSettings"),
     "../ads/adDiagnostics": { formatAdDiagnostics: () => "" }, "../services/firestoreSubscription": { firestoreDiagnosticsEnabled: false },
+    "../services/socialAuth": { hasAuthMethod: () => false, reauthenticationMethods: () => [] },
     "../constants/sportsCategories": require("../constants/sportsCategories"),
     "../utils/teamInvitation": require("../utils/teamInvitation"),
     "@react-native-async-storage/async-storage": { __esModule: true, default: { getItem: async () => null, setItem: async () => {} } } };
@@ -74,17 +79,77 @@ function screenHarness(screen = "CalendarScreen", changes = {}, overrides = {}, 
   const code = transformSync(source, { cwd: root, configFile: false, babelrc: false,
     plugins: ["@babel/plugin-transform-react-jsx", "@babel/plugin-transform-modules-commonjs"] }).code;
   const exports = {};
-  vm.runInNewContext(code, { exports, module: { exports }, global: {}, console, setTimeout: () => 1, clearTimeout: idle,
+  vm.runInNewContext(code, { exports, module: { exports }, global: {}, console, Date: ScreenDate, setTimeout: () => 1, clearTimeout: idle,
     require(name) { assert.ok(name in modules, name); return modules[name]; } });
   h.mount(() => exports.default(props));
   if (screen === "CalendarScreen") { h.find((node) => node.type === "Calendar").props.onDayPress({ dateString: "2099-01-10" }); h.render(); }
   return { h, alerts, writes, profiles, services,
+    setTime(time) { clock = () => time; },
     change(values, authValues = {}) { props = { ...props, ...values }; auth = { ...auth, ...authValues }; h.update(); },
     button(label) { return h.find((node) => node.type === "TouchableOpacity" && h.text(node) === label); },
     byLabel(label) { return h.find((node) => node.props?.accessibilityLabel === label); },
     input() { return h.find((node) => node.type === "TextInput" && node.props.placeholder === "例: 体調不良のため欠席します"); },
     open() { const button = this.button("不参加連絡"); assert.ok(button); button.props.onPress(); h.render(); } };
 }
+
+test("settings show the hours only for zero days and save both values together", async () => {
+  const s = screenHarness("SettingsScreen", {
+    currentUserUid: "staff", currentUser: "Staff", absenceDeadlineReady: true,
+    absenceDeadlineDaysBefore: 2, absenceDeadlineHoursBeforeStart: 4,
+  });
+  s.h.find((node) => node.props?.title === "📅 不参加連絡期限").props.onToggle();
+  s.h.render();
+  const days = () => s.byLabel("送信を締め切る日数");
+  const hours = () => s.byLabel("予定開始から締切までの時間");
+  const save = () => s.button("不参加連絡期限を保存").props.onPress();
+  assert.equal(hours(), null);
+  days().props.onChangeText("0");
+  s.h.render();
+  assert.equal(hours().props.value, "4");
+  for (const invalid of ["", "7", "1.5"]) {
+    hours().props.onChangeText(invalid);
+    s.h.render();
+    await save();
+    assert.equal(s.alerts.at(-1)[0], "入力エラー");
+  }
+  assert.equal(s.writes.length, 0);
+  hours().props.onChangeText("6");
+  s.h.render();
+  await save();
+  s.h.render();
+  assert.deepEqual({ ...s.writes[0][2] }, { absenceDeadlineDaysBefore: 0, absenceDeadlineHoursBeforeStart: 6 });
+  days().props.onChangeText("1");
+  s.h.render();
+  assert.equal(hours(), null);
+  await save();
+  assert.deepEqual({ ...s.writes[1][2] }, { absenceDeadlineDaysBefore: 1 });
+  s.h.unmount();
+});
+
+test("the calendar displays the previous-day JST cutoff and rechecks it on send", async () => {
+  const date = "2099-01-10";
+  const deadline = Date.parse("2099-01-09T23:00:00+09:00");
+  const s = screenHarness("CalendarScreen", {
+    currentUserUid: "child", currentUser: "Same name",
+    absenceDeadlineDaysBefore: 0, absenceDeadlineHoursBeforeStart: 6,
+    clubEvents: [{ id: "event", date, status: "active", startTime: "18:00",
+      timeSchedules: { [date]: { start: "05:00" } }, absenceComments: [] }],
+  });
+  s.setTime(deadline - 1);
+  s.open();
+  assert.match(s.h.text(s.h.render()), /受付締切 1月9日\s*23:00（日本時間）/);
+  s.input().props.onChangeText("Synthetic absence");
+  s.h.render();
+  const send = s.button("送信");
+  assert.equal(send.props.disabled, false);
+  s.setTime(deadline);
+  await send.props.onPress();
+  s.h.render();
+  assert.equal(s.writes.length, 0);
+  assert.equal(s.alerts.at(-1)[0], "受付期限終了");
+  assert.equal(s.button("送信"), null);
+  s.h.unmount();
+});
 
 for (const os of ["android", "ios"]) test(`${os}: parent chooses a child by UID, sends once and sees proxy attribution`, async () => {
   const s = screenHarness("CalendarScreen", {}, {}, os); s.open();

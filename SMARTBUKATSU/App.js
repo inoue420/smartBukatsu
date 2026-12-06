@@ -130,9 +130,13 @@ function AppContent() {
   const [alertThresholds, setAlertThresholds] = useState({
     ...DEFAULT_ALERT_THRESHOLDS,
   });
-  const [absenceDeadlineDaysBefore, setAbsenceDeadlineDaysBefore] = useState(
-    DEFAULT_ABSENCE_DEADLINE_DAYS_BEFORE,
-  );
+  const [absenceDeadlineSettings, setAbsenceDeadlineSettings] = useState(null);
+  const absenceDeadlineReady = Boolean(absenceDeadlineSettings &&
+    absenceDeadlineSettings.teamId === activeTeamId && absenceDeadlineSettings.uid === user?.uid);
+  const absenceDeadlineDaysBefore = absenceDeadlineReady
+    ? absenceDeadlineSettings.daysBefore : DEFAULT_ABSENCE_DEADLINE_DAYS_BEFORE;
+  const absenceDeadlineHoursBeforeStart = absenceDeadlineReady
+    ? absenceDeadlineSettings.hoursBeforeStart : 0;
   const [absenceDetailsVisible, setAbsenceDetailsVisible] = useState(
     DEFAULT_ABSENCE_DETAILS_VISIBLE,
   );
@@ -340,7 +344,7 @@ function AppContent() {
     setMembershipBatchPending(false);
     setGrades(["1年生", "2年生", "3年生"]);
     setPositions(["GK", "CP", "マネージャー"]);
-    setAbsenceDeadlineDaysBefore(DEFAULT_ABSENCE_DEADLINE_DAYS_BEFORE);
+    setAbsenceDeadlineSettings(null);
     setAbsenceDetailsVisible(DEFAULT_ABSENCE_DETAILS_VISIBLE);
     setDailyReportCommentSettings(null);
     setCalendarSettings(null);
@@ -357,16 +361,15 @@ function AppContent() {
           setTeamName(data.name || "名称未設定のチーム");
           setGrades(data.grades ?? ["1年生", "2年生", "3年生"]);
           setPositions(data.positions ?? ["GK", "CP", "マネージャー"]);
-          const configuredAbsenceDeadline = Number(
-            data.absenceDeadlineDaysBefore,
-          );
-          setAbsenceDeadlineDaysBefore(
-            Number.isInteger(configuredAbsenceDeadline) &&
-              configuredAbsenceDeadline >= 0 &&
-              configuredAbsenceDeadline <= 365
-              ? configuredAbsenceDeadline
-              : DEFAULT_ABSENCE_DEADLINE_DAYS_BEFORE,
-          );
+          const days = Number(data.absenceDeadlineDaysBefore);
+          const hours = data.absenceDeadlineHoursBeforeStart;
+          setAbsenceDeadlineSettings({
+            teamId: activeTeamId,
+            uid: user.uid,
+            daysBefore: Number.isInteger(days) && days >= 0 && days <= 365
+              ? days : DEFAULT_ABSENCE_DEADLINE_DAYS_BEFORE,
+            hoursBeforeStart: Number.isInteger(hours) && hours >= 0 && hours <= 6 ? hours : 0,
+          });
           setAbsenceDetailsVisible(data.absenceDetailsVisible !== false);
         }
       });
@@ -641,6 +644,7 @@ function AppContent() {
                   personalEvents={personalEvents}
                   setPersonalEvents={setPersonalEvents}
                   absenceDeadlineDaysBefore={absenceDeadlineDaysBefore}
+                  absenceDeadlineHoursBeforeStart={absenceDeadlineHoursBeforeStart}
                   absenceDetailsVisible={absenceDetailsVisible}
                 />
               )}
@@ -745,7 +749,8 @@ function AppContent() {
                   setAlertThresholds={setAlertThresholds}
                   userProfiles={userProfiles}
                   absenceDeadlineDaysBefore={absenceDeadlineDaysBefore}
-                  setAbsenceDeadlineDaysBefore={setAbsenceDeadlineDaysBefore}
+                  absenceDeadlineHoursBeforeStart={absenceDeadlineHoursBeforeStart}
+                  absenceDeadlineReady={absenceDeadlineReady}
                   absenceDetailsVisible={absenceDetailsVisible}
                   setAbsenceDetailsVisible={setAbsenceDetailsVisible}
                   setUserProfiles={setUserProfiles}

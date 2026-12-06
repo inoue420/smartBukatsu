@@ -22,7 +22,7 @@ test("guardian linking, attendance, rules, lifecycle and concurrent writes on re
   const denied = (promise) => assert.rejects(promise, (error) => error.code === "permission-denied");
   const client = (uid) => {
     const app = initializeApp({ projectId: project, apiKey: "emulator-only", appId: "emulator-only" }, `guardian-${uid}`), value = sdk.getFirestore(app);
-    sdk.connectFirestoreEmulator(value, "127.0.0.1", 8193, { mockUserToken: { sub: uid } }); clients.push({ app, db: value }); return value;
+    sdk.connectFirestoreEmulator(value, "127.0.0.1", 8193, { mockUserToken: { sub: uid, email_verified: true } }); clients.push({ app, db: value }); return value;
   };
   const commentData = { date: "2099-01-10", endDate: "2099-01-10", status: "active", startTime: "09:00", absenceComments: [] };
   try {
@@ -153,7 +153,19 @@ test("guardian linking, attendance, rules, lifecycle and concurrent writes on re
       clock = Date.parse("2099-01-10T17:59:59+09:00"); await send("parent", "child", { eventId: "deadline" });
       clock = Date.parse("2099-01-10T18:00:00+09:00");
       await assert.rejects(send("parent", "sibling", { eventId: "deadline" }), (error) => error.code === "failed-precondition");
-      clock = Date.parse("2099-01-01T00:00:00+09:00"); await root.update({ absenceDeadlineDaysBefore: 3 });
+      await root.update({ absenceDeadlineHoursBeforeStart: 6 });
+      await events.doc("deadline").update({ timeSchedules: { "2099-01-10": { start: "05:00" } } });
+      const cutoff = Date.parse("2099-01-09T23:00:00+09:00");
+      clock = cutoff - 1;
+      const selfReport = await send("sibling", "sibling", { eventId: "deadline" });
+      assert.equal(selfReport.added, true);
+      for (const time of [cutoff, cutoff + 1]) {
+        clock = time;
+        await assert.rejects(send("parent", "sibling", { eventId: "deadline" }), (error) => error.code === "failed-precondition");
+      }
+      await call("cancel", "parent", { eventId: "deadline", commentId: selfReport.comment.id });
+      clock = Date.parse("2099-01-01T00:00:00+09:00");
+      await root.update({ absenceDeadlineDaysBefore: 3, absenceDeadlineHoursBeforeStart: admin.FieldValue.delete() });
     });
     await t.test("unlinking immediately rejects new sends and cancellation even with stale UI data", async () => {
       const existing = await send("parent");
@@ -169,11 +181,12 @@ test("guardian linking, attendance, rules, lifecycle and concurrent writes on re
       assert.equal((await members.doc("parent").get()).data().childUids.includes("child"), false);
       await members.doc("child").update({ role: "member" }); await link("owner");
       const old = await members.doc("child").get(); await members.doc("child").delete();
+      const deleted = await members.doc("child").get();
       await denied(send("parent"));
       await members.doc("child").set({ name: "Synthetic rejoined child", role: "member" });
       await denied(send("parent"));
       await link("owner");
-      await backend.membershipChanged({ params: { teamId: "team", uid: "child" }, data: { before: old, after: { exists: false } } });
+      await backend.membershipChanged({ params: { teamId: "team", uid: "child" }, data: { before: old, after: deleted } });
       assert.equal((await members.doc("parent").get()).data().childUids.includes("child"), true, "delayed cleanup must retain a newly approved membership link");
       await send("parent");
       const guardianBefore = await members.doc("parent").get(); await members.doc("parent").update({ role: "member" });
@@ -335,6 +348,33 @@ test("legacy app self-report compatibility preserves schedule, peer reports and 
       const cutoffDay = new Date(Date.parse(`${today}T00:00:00Z`) + 3 * 86400000).toISOString().substring(0, 10);
       await events.doc("three-day-cutoff").set({ ...base, date: cutoffDay, endDate: cutoffDay });
       await denied(legacyAdd(a, "three-day-cutoff", comment("a", { date: cutoffDay })));
+    });
+    await t.test("configured hour offsets apply to old self-reports with or without editor permissions", async () => {
+      const staff = client("staff");
+      const teamDoc = (value) => sdk.doc(value, "teams", teamId);
+      for (const value of [-1, 7, 1.5, "3", null]) {
+        await denied(sdk.updateDoc(teamDoc(staff), { absenceDeadlineHoursBeforeStart: value }));
+      }
+      await denied(sdk.updateDoc(teamDoc(a), { absenceDeadlineHoursBeforeStart: 6 }));
+      await sdk.updateDoc(teamDoc(staff), { absenceDeadlineDaysBefore: 0, absenceDeadlineHoursBeforeStart: 6 });
+
+      const jstParts = (hoursAhead) => new Date(Date.now() + (9 + hoursAhead) * 3600000).toISOString();
+      const closedDateTime = jstParts(3);
+      const openDateTime = jstParts(8);
+      const schedule = (dateTime) => {
+        const date = dateTime.slice(0, 10);
+        return { ...base, date, endDate: date, timeSchedules: { [date]: { start: dateTime.slice(11, 16) } } };
+      };
+      const closed = schedule(closedDateTime), open = schedule(openDateTime);
+      await events.doc("closed-hours").set(closed);
+      await events.doc("open-hours").set(open);
+      for (const [actor, uid] of [[a, "a"], [staff, "staff"]]) {
+        await denied(legacyAdd(actor, "closed-hours", comment(uid, { date: closed.date })));
+        const entry = comment(uid, { date: open.date });
+        await legacyAdd(actor, "open-hours", entry);
+        await legacyCancel(actor, "open-hours", entry);
+      }
+      await sdk.updateDoc(eventDoc(staff, "closed-hours"), { title: "Synthetic edit after cutoff" });
     });
   } finally {
     await Promise.all(clients.map(async (value) => { await sdk.terminate(value.db); await deleteApp(value.app); }));

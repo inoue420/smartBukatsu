@@ -1,4 +1,5 @@
 const { batchMembershipChange } = require("./membershipCore");
+const { absenceDeadline } = require("./absenceDeadline");
 const CHILD_ROLES = ["member", "captain", "staff"];
 const MANAGER_ROLES = ["owner", "admin", "staff"];
 const MEMBER_ROLES = [...MANAGER_ROLES, "captain", "member", "guardian"];
@@ -26,17 +27,6 @@ function eventDates(event) {
   }
   return dates;
 }
-function absenceDeadline(event, date, daysBefore) {
-  const days = Number(daysBefore);
-  const safeDays = Number.isInteger(days) && days >= 0 && days <= 365 ? days : 3;
-  const schedule = event.timeSchedules?.[date];
-  const allDay = schedule?.isAllDay ?? event.isAllDay;
-  const start = allDay ? "" : schedule?.start || event.startTime;
-  const time = safeDays === 0 && /^([01]\d|2[0-3]):[0-5]\d$/.test(start || "") ? start : "00:00";
-  // Team calendar dates and notification schedules use Japan time.
-  return Date.parse(`${date}T${time}:00+09:00`) - safeDays * 86400000;
-}
-
 function createGuardianAbsenceBackend({ firestore, FieldValue, HttpsError, now = () => Date.now() }) {
   const fail = (code, message) => { throw new HttpsError(code, message); };
   const memberRef = (teamId, uid) => firestore.collection("teams").doc(teamId).collection("members").doc(uid);
@@ -126,7 +116,10 @@ function createGuardianAbsenceBackend({ firestore, FieldValue, HttpsError, now =
       if (!snapshot.exists) fail("not-found", "予定が見つかりません。");
       const event = snapshot.data(), dates = eventDates(event);
       if (event.status === "deleted" || event.status === "pending" || !dates.includes(date)) fail("failed-precondition", "この日付の予定には登録できません。");
-      if (now() >= absenceDeadline(event, date, team.data().absenceDeadlineDaysBefore)) fail("failed-precondition", "この予定の不参加連絡は受付期限を過ぎています。");
+      const { absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart } = team.data();
+      if (now() >= absenceDeadline(event, date, absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart)) {
+        fail("failed-precondition", "この予定の不参加連絡は受付期限を過ぎています。");
+      }
       const comments = commentsOf(event);
       const existing = comments.find((comment) => (manual ? comment.childId === targetChildId : !comment.childId && comment.uid === targetUid) &&
         (dates.length <= 1 || dateKey(comment.date) === date));
