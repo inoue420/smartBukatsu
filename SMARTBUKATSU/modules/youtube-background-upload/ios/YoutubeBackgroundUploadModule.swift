@@ -157,9 +157,12 @@ private final class YoutubeTransfer: NSObject, URLSessionDataDelegate {
         }
       } catch {
         try? FileManager.default.removeItem(at: destination)
+        let message = (error as? CocoaError)?.code == .fileWriteOutOfSpace
+          ? "動画の送信に必要な端末の空き容量が足りません。空き容量を増やしてから再開してください。"
+          : "送信ファイルを準備できません。元の動画と端末の空き容量を確認してください。"
         DispatchQueue.main.async {
           self.preparingFile = false
-          self.finish(pending, id: nil, message: "送信ファイルを準備できません。元の動画と端末の空き容量を確認してください。")
+          self.finish(pending, id: nil, message: message)
           self.completeEventsIfReady()
         }
       }
@@ -220,6 +223,10 @@ private final class YoutubeTransfer: NSObject, URLSessionDataDelegate {
 
   private static func copyFile(_ pending: Attempt, source: URL, destination: URL, offset: Int64, size: Int64) throws {
     let manager = FileManager.default
+    let volume = try? destination.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+    if let available = volume?.volumeAvailableCapacityForImportantUsage, available < size - offset {
+      throw CocoaError(.fileWriteOutOfSpace)
+    }
     guard try source.resourceValues(forKeys: [.fileSizeKey]).fileSize == Int(size),
           manager.createFile(atPath: destination.path, contents: nil,
                              attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else {

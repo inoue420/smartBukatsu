@@ -8,7 +8,7 @@ function setup() {
     clientSecret: "mock", redirectUri: "https://example.test/oauth" };
   const requests = [];
   let eligible = true;
-  const googleState = { expired: false, channel: "channel" };
+  const googleState = { expired: false, channel: "channel", longUploadsStatus: "eligible" };
   const scopes = ["upload", "readonly"].map(s => "https://www.googleapis.com/auth/youtube." + s).join(" ");
   const http = async (url, options) => {
     requests.push({ url, options });
@@ -17,7 +17,12 @@ function setup() {
     }
     if (url.endsWith("/token")) return Response.json({ access_token: "access-test", refresh_token: "refresh-test",
       scope: scopes, expires_in: 3600 });
-    if (url.includes("/channels?")) return Response.json({ items: [{ id: googleState.channel, snippet: { title: "Team" } }] });
+    if (url.includes("/channels?")) {
+      assert.equal(new URL(url).searchParams.get("part"), "snippet,status");
+      return Response.json({ items: [{ id: googleState.channel, snippet: { title: "Team" }, status: {
+        longUploadsStatus: googleState.longUploadsStatus,
+      } }] });
+    }
     if (url.includes("/upload/")) return new Response(null, { headers: { location: "https://www.googleapis.com/upload/youtube/v3/videos?id=mock" } });
     if (url.endsWith("/revoke")) return new Response(null);
     if (url.includes("/videos?")) return Response.json({ items: [{ snippet: { channelId: "channel" }, processingDetails: { processingStatus: "succeeded" }, status: { privacyStatus: "private" } }] });
@@ -40,7 +45,7 @@ const sample = { channelId: "channel", title: "試合", description: "", privacy
 test("privacy, kids designation, explicit consent and limits are validated before insertion", () => {
   assert.equal(uploadMetadata(sample).status.privacyStatus, "unlisted");
   for (const override of [{ privacy: undefined }, { privacy: "public" }, { kids: null }, { accepted: false },
-    { size: 1024 ** 3 + 1 }, { title: " " }, { title: "<bad>" }, { description: "あ".repeat(1667) }]) {
+    { size: 0 }, { size: 1.5 }, { title: " " }, { title: "<bad>" }, { description: "あ".repeat(1667) }]) {
     assert.equal(uploadMetadata({ ...sample, ...override }), null);
   }
   assert.equal(uploadMetadata({ ...sample, privacy: "public", publicConfirmed: true, kids: true }).status.selfDeclaredMadeForKids, true);
@@ -65,9 +70,9 @@ test("start only sends metadata; resume refreshes credentials, and status report
   const f = setup();
   const { connection } = await f.connect();
   await assert.rejects(f.call("start", { ...sample, connection, channelId: "foreign" }), { code: "invalid-argument" });
-  const { session } = await f.call("start", { ...sample, connection });
+  const { session } = await f.call("start", { ...sample, size: 8 * 1024 ** 3, connection });
   const start = f.requests.find(req => req.url.includes("/upload/"));
-  assert.equal(start.options.headers["X-Upload-Content-Length"], "123");
+  assert.equal(start.options.headers["X-Upload-Content-Length"], "8589934592");
   assert.deepEqual(JSON.parse(start.options.body).status, { privacyStatus: "unlisted", selfDeclaredMadeForKids: false });
   const permit = await f.call("resume", { session, connection });
   assert.equal(permit.accessToken, "access-test");
@@ -77,6 +82,18 @@ test("start only sends metadata; resume refreshes credentials, and status report
   await assert.rejects(f.call("resume", { session, connection }), { code: "permission-denied" });
   await assert.rejects(f.call("disconnect", { connection }, "two"), { code: "failed-precondition" });
   assert.deepEqual(await f.call("disconnect", { connection }), { revoked: true });
+});
+
+test("channel eligibility is refreshed for the original linked channel", async () => {
+  const f = setup();
+  const { connection, longUploadsStatus } = await f.connect();
+  assert.equal(longUploadsStatus, "eligible");
+  f.googleState.longUploadsStatus = "allowed";
+  assert.equal((await f.call("channel", { connection })).longUploadsStatus, "allowed");
+  f.googleState.longUploadsStatus = undefined;
+  assert.equal((await f.call("channel", { connection })).longUploadsStatus, "longUploadsUnspecified");
+  f.googleState.channel = "other-channel";
+  await assert.rejects(f.call("channel", { connection }), { code: "failed-precondition" });
 });
 
 test("expired consent can resume the same session only for its original channel after reauthorization", async () => {

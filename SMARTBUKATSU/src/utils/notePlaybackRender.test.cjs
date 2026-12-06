@@ -158,6 +158,7 @@ function mountNote(os, overrides = {}) {
     "../utils/recordedTagPermissions": require("./recordedTagPermissions"),
     "../utils/clipPlaybackTransition": require("./clipPlaybackTransition"),
     "../utils/youtubePlaybackRateBridge": require("./youtubePlaybackRateBridge"),
+    "../utils/videoUrl": require("./videoUrl"),
     "../utils/tacticalNotes": require("./tacticalNotes"), "../services/firestoreService": {},
   };
   const module = { exports: {} };

@@ -31,6 +31,7 @@ function fixture() {
   };
   const modules = {
     "@react-native-async-storage/async-storage": storage, "expo-constants": {}, "expo-web-browser": {},
+    "react-native": { Platform: { get OS() { return state.os ?? "ios"; } } },
     "../firebase": { auth: { currentUser: { uid: owner.uid } }, db: {}, cloudFunctions: {} },
     "firebase/functions": { httpsCallable: (_functions, name) => async data => {
       calls.push(data.action || name);
@@ -51,13 +52,16 @@ function fixture() {
           set: (ref, data) => { writes.push(ref.id); projects.set(ref.id, data); } });
       },
     },
-    expo: { requireNativeModule: () => ({ FileSystemFile: class {
-      exists = true; size = 4; modificationTime = 123;
+    expo: { requireOptionalNativeModule: () => state.native, requireNativeModule: () => ({ FileSystemFile: class {
+      exists = true; size = state.fileSize ?? 4; modificationTime = 123;
       open() { return { readBytes(n) { return new Uint8Array(n); }, close() {} }; }
     } }) },
     "expo/fetch": { async fetch(_url, init) {
       const range = init.headers["Content-Range"];
       chunks.push(range);
+      if (state.largeProbe && range === `bytes */${state.fileSize}`) {
+        return new Response(null, { status: 308, headers: state.largeProbe });
+      }
       if (!state.received && range === "bytes */4") return new Response(null, { status: 308 });
       state.received = true;
       return Response.json({ id: "abcdefghijk" }, { status: 201 });
@@ -70,6 +74,40 @@ function fixture() {
   }, setTimeout, URL });
   return { api: module.exports, state, projects, local, calls, chunks, writes };
 }
+
+test("accepts a local video larger than 1 GiB and longer than 120 minutes", () => {
+  const f = fixture();
+  f.state.fileSize = 8 * 1024 ** 3;
+  const duration = 121 * 60 * 1000;
+  const source = f.api.inspectVideo({ uri: "file:///video.mp4", duration });
+  assert.equal(source.duration, duration);
+  assert.equal(source.size, f.state.fileSize);
+  assert.throws(() => f.api.inspectVideo({ uri: "file:///video.mp4", duration: 0 }), /長さと容量/);
+});
+
+test("Android directs oversized foreground uploads to a supported path and preserves resumable sessions", async () => {
+  const f = fixture(), api = f.api;
+  f.state.os = "android";
+  const asset = { uri: "file:///video.mp4", duration: 121 * 60 * 1000 };
+  f.state.fileSize = 0x7fffffff;
+  assert.equal(api.inspectVideo(asset).size, f.state.fileSize);
+  f.state.fileSize = 3 * 1024 ** 3;
+  assert.throws(() => api.inspectVideo(asset), /YouTubeに投稿してから動画URLを登録/);
+  f.state.native = {};
+  const source = api.inspectVideo(asset);
+  assert.equal(source.size, f.state.fileSize);
+  const job = await api.startUpload(owner, grant, source, { title: "試合", privacy: "unlisted" }, { title: "試合" });
+  f.state.native = null;
+  f.state.failResult = false;
+  f.state.largeProbe = {};
+  const send = () => api.sendUpload(owner, grant, job, new AbortController().signal, () => {}, () => {});
+  await assert.rejects(send(), /YouTubeに投稿してから動画URLを登録/);
+  assert.equal((await api.loadUpload(owner, "job")).session, job.session);
+  assert.deepEqual(f.chunks, [`bytes */${source.size}`]);
+  f.state.largeProbe = { range: "bytes=0-2147483647" };
+  assert.equal((await send()).videoId, "abcdefghijk");
+  assert.match(f.chunks.at(-1), /^bytes 2147483648-/);
+});
 
 test("native client persists the session before transfer and recovers a lost local result and failed Firestore save", async () => {
   const f = fixture(), api = f.api;
