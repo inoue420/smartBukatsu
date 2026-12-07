@@ -19,6 +19,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import GuideHelpLink from "../components/GuideHelpLink";
+import { getCompactTagLayout, useVideoTagSize, VideoTagSizeButton } from "../components/VideoTagSize";
 import VideoViewingRegistrationModal, { ViewingProjectPicker } from "../components/VideoViewingRegistrationModal";
 import { useVideoViewingRegistration } from "../hooks/useVideoViewingRegistration";
 import { hasViewingTags, viewingPermissions } from "../utils/videoViewingGuidance";
@@ -172,8 +173,10 @@ const ProjectDetailScreen = ({
   });
   const isSavingClipSettingsRef = useRef(false);
 
-  const { width, height } = useWindowDimensions();
+  const { width, height, fontScale = 1 } = useWindowDimensions();
   const isLandscape = width > height;
+  const { size: tagSize } = useVideoTagSize();
+  const compactTags = getCompactTagLayout(tagSize, { landscape: isLandscape });
 
   const [isSideUiVisible, setIsSideUiVisible] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
@@ -938,13 +941,19 @@ const ProjectDetailScreen = ({
         showsVerticalScrollIndicator={false}
       >
         {userRole !== "alumni" && <View style={isLandscape ? styles.fsTagArea : styles.quickTagArea}>
-          <Text style={isLandscape ? styles.fsTagTitle : styles.quickTagTitle}>
-            タグリスト: {activeTagGroupName} / 複数選択してから「記録」をタップ
-            {!usesTagGroup ? " (長押しで削除)" : ""}
-          </Text>
+          <View style={styles.tagToolbar}>
+            <Text style={[isLandscape ? styles.fsTagTitle : styles.quickTagTitle, styles.tagToolbarText]}>
+              タグリスト: {activeTagGroupName} / 複数選択してから「記録」をタップ
+              {!usesTagGroup ? " (長押しで削除)" : ""}
+            </Text>
+            <VideoTagSizeButton dark={isLandscape} />
+          </View>
 
           <View
-            style={isLandscape ? styles.fsTagsWrapper : styles.quickTagsWrapper}
+            style={[
+              isLandscape ? styles.fsTagsWrapper : styles.quickTagsWrapper,
+              isLandscape && compactTags && { justifyContent: "flex-start", columnGap: compactTags.gap },
+            ]}
           >
             {quickTags.map((tag) => {
               const isSelected = selectedQuickTags.includes(tag);
@@ -953,8 +962,16 @@ const ProjectDetailScreen = ({
                   key={tag}
                   style={[
                     isLandscape ? styles.fsTagBtn : styles.quickTagBtn,
+                    compactTags && [compactTags.button, {
+                      marginRight: isLandscape ? 0 : compactTags.gap,
+                      marginBottom: compactTags.gap,
+                      maxWidth: "98%",
+                    }],
+                    isLandscape && compactTags && fontScale <= 1.15 && styles.fsContentWidthTag,
                     isSelected && styles.quickTagBtnSelected,
                   ]}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSelected, disabled: !canEditVideoTags }}
                   onPress={() => toggleQuickTag(tag)}
                   onLongPress={canEditVideoTags && !usesTagGroup ? () => handleDeleteQuickTag(tag) : undefined}
                   disabled={!canEditVideoTags}
@@ -964,6 +981,7 @@ const ProjectDetailScreen = ({
                       isLandscape
                         ? styles.fsTagBtnText
                         : styles.quickTagBtnText,
+                      compactTags?.text,
                       isSelected && styles.quickTagBtnTextSelected,
                     ]}
                   >
@@ -1534,6 +1552,14 @@ const styles = StyleSheet.create({
     textAlign: "center",
     marginTop: 5,
   },
+  tagToolbar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    marginBottom: 8,
+  },
+  tagToolbarText: { flexGrow: 1, flexShrink: 1, flexBasis: 130, textAlign: "left", marginBottom: 0, marginTop: 0 },
   fsTagsWrapper: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -1556,6 +1582,7 @@ const styles = StyleSheet.create({
     fontWeight: "bold",
     textAlign: "center",
   },
+  fsContentWidthTag: { width: "auto" },
   fsAddTagBtn: {
     backgroundColor: "transparent",
     borderWidth: 1,
