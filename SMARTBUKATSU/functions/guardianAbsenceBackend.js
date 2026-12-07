@@ -95,11 +95,14 @@ function createGuardianAbsenceBackend({ firestore, FieldValue, HttpsError, now =
     });
   }
   async function submit(request) {
-    const { uid, teamId, eventId, targetUid = uid, targetChildId, date, text } = context(request);
+    const { uid, teamId, eventId, targetUid = uid, targetChildId, date, text, reportType } = context(request);
     const manual = targetChildId !== undefined;
+    if (reportType !== undefined && reportType !== "absence" && reportType !== "late") {
+      fail("invalid-argument", "欠席・遅刻のいずれかを選んでください。");
+    }
     if (!validId(eventId) || !(manual ? validId(targetChildId) && request.data.targetUid === undefined : validId(targetUid)) ||
       !validDate(date) || typeof text !== "string" || !text.trim() || text.trim().length > 2000) {
-      fail("invalid-argument", "日付・対象者・不参加コメントを確認してください（2000文字以内）。");
+      fail("invalid-argument", "日付・対象者・コメントを確認してください（2000文字以内）。");
     }
     const teamRef = firestore.collection("teams").doc(teamId), eventRef = teamRef.collection("clubEvents").doc(eventId);
     const commentId = teamRef.collection("clubEvents").doc().id;
@@ -112,20 +115,22 @@ function createGuardianAbsenceBackend({ firestore, FieldValue, HttpsError, now =
         if (caller.data().role !== "guardian") fail("permission-denied", "紐づいた保護者のみ代理登録できます。");
         assertManualLinked(caller, target);
       } else if (caller.data().role === "guardian") assertLinked(caller, target);
-      else if (targetUid !== uid) fail("permission-denied", "本人の不参加連絡のみ登録できます。");
+      else if (targetUid !== uid) fail("permission-denied", "本人の遅刻・欠席連絡のみ登録できます。");
       if (!snapshot.exists) fail("not-found", "予定が見つかりません。");
       const event = snapshot.data(), dates = eventDates(event);
       if (event.status === "deleted" || event.status === "pending" || !dates.includes(date)) fail("failed-precondition", "この日付の予定には登録できません。");
       const { absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart } = team.data();
-      if (now() >= absenceDeadline(event, date, absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart)) {
-        fail("failed-precondition", "この予定の不参加連絡は受付期限を過ぎています。");
+      const submittedAt = now();
+      if (submittedAt >= absenceDeadline(event, date, absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart, reportType)) {
+        fail("failed-precondition", `この予定の${reportType === "late" ? "遅刻" : "欠席"}連絡は受付期限を過ぎています。`);
       }
       const comments = commentsOf(event);
       const existing = comments.find((comment) => (manual ? comment.childId === targetChildId : !comment.childId && comment.uid === targetUid) &&
         (dates.length <= 1 || dateKey(comment.date) === date));
       if (existing) return { added: false, comment: existing };
       const comment = { id: commentId, uid: manual ? "" : targetUid, ...(manual ? { childId: targetChildId } : {}), user: target.data().name || "名称未設定", text: text.trim(), date,
-        time: new Date(now()).toISOString(), submittedBy: { uid, user: caller.data().name || "名称未設定" } };
+        ...(reportType === undefined ? {} : { reportType }),
+        time: new Date(submittedAt).toISOString(), submittedBy: { uid, user: caller.data().name || "名称未設定" } };
       tx.update(eventRef, { absenceComments: [...comments, comment], updatedAt: FieldValue.serverTimestamp() });
       for (const id of new Set(manual ? [uid] : [uid, targetUid])) tx.set(anchor(id, teamId), { teamId });
       return { added: true, comment };
@@ -149,7 +154,7 @@ function createGuardianAbsenceBackend({ firestore, FieldValue, HttpsError, now =
           if (!validId(comment.uid)) fail("permission-denied", "この連絡は取り消せません。");
           assertLinked(caller, await tx.get(memberRef(teamId, comment.uid)));
         }
-      } else if (comment.childId || comment.uid !== uid) fail("permission-denied", "本人の不参加連絡のみ取り消せます。");
+      } else if (comment.childId || comment.uid !== uid) fail("permission-denied", "本人の遅刻・欠席連絡のみ取り消せます。");
       tx.update(eventRef, { absenceComments: comments.filter((item) => item.id !== commentId), updatedAt: FieldValue.serverTimestamp() });
       return { removed: true };
     });

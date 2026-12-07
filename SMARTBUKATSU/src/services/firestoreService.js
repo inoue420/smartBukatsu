@@ -667,8 +667,9 @@ export async function removeClubEventAbsenceComment(
   return response.data;
 }
 
-export async function submitClubEventAbsence(teamId, eventId, targetUid, date, text, targetChildId = null) {
+export async function submitClubEventAbsence(teamId, eventId, targetUid, date, text, targetChildId = null, reportType) {
   const response = await httpsCallable(cloudFunctions, "submitClubEventAbsence")({ teamId, eventId, date, text,
+    ...(reportType === undefined ? {} : { reportType }),
     ...(targetChildId ? { targetChildId } : { targetUid }) });
   return response.data;
 }
