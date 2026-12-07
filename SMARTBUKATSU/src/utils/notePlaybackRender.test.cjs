@@ -10,6 +10,9 @@ const screenCode = transformSync(screenSource, { configFile: false, babelrc: fal
 const rateCode = transformSync(fs.readFileSync(path.join(__dirname, "../hooks/useVideoPlaybackRate.js"), "utf8"), {
   configFile: false, babelrc: false, plugins: ["@babel/plugin-transform-modules-commonjs"],
 }).code;
+const tagSizeCode = transformSync(fs.readFileSync(path.join(__dirname, "../components/VideoTagSize.js"), "utf8"), {
+  configFile: false, babelrc: false, plugins: ["@babel/plugin-transform-react-jsx", "@babel/plugin-transform-modules-commonjs"],
+}).code;
 const youtubePackage = path.dirname(require.resolve("react-native-youtube-iframe/package.json"));
 const youtubeCode = transformSync(fs.readFileSync(path.join(youtubePackage, "src/YoutubeIframe.js"), "utf8"), {
   configFile: false, babelrc: false,
@@ -136,7 +139,9 @@ function mountNote(os, overrides = {}) {
     Alert: { alert() {} },
   }, { get: (target, name) => target[name] ?? name });
   const modules = {
-    react: { __esModule: true, default: react, ...react }, "react-native": native,
+    react: { __esModule: true, default: react, ...react,
+      useSyncExternalStore: (_subscribe, getSnapshot) => props.tagSize || getSnapshot() }, "react-native": native,
+    "@react-native-async-storage/async-storage": {},
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
     "expo-av": { Video: "Video", ResizeMode: { CONTAIN: "contain" } },
     "expo-clipboard": { getStringAsync: async () => "" },
@@ -172,6 +177,9 @@ function mountNote(os, overrides = {}) {
   const rateModule = { exports: {} };
   vm.runInNewContext(rateCode, { ...context, module: rateModule, exports: rateModule.exports });
   modules["../hooks/useVideoPlaybackRate"] = rateModule.exports;
+  const tagSizeModule = { exports: {} };
+  vm.runInNewContext(tagSizeCode, { ...context, module: tagSizeModule, exports: tagSizeModule.exports });
+  modules["../components/VideoTagSize"] = tagSizeModule.exports;
   vm.runInNewContext(screenCode, context);
   const props = { navigation: {}, currentUser: "部員", currentUserUid: "member",
     userProfiles: { member: { uid: "member", role: "member" } },
@@ -425,6 +433,47 @@ function viewingPlaybackFixture(kind) {
     ] }], highlightProjects: [{ id: "view", title: "閲覧用", videoIds: ["video"] }],
   };
 }
+
+for (const os of ["android", "ios"]) {
+  test(`${os}: changing tag size keeps the viewing filter and current clip`, async () => {
+    let dimensions = { width: 390, height: 844 };
+    const screen = mountNote(os, { ...viewingPlaybackFixture("youtube"), windowDimensions: () => dimensions });
+    screen.render();
+    const tag = () => screen.find(node => node.type === "TouchableOpacity" && node.children?.[0]?.children?.[0] === "得点");
+    const and = () => screen.find(node => node.props?.accessibilityRole === "radio" && node.children?.[0]?.children?.[0] === "AND (すべて含む)");
+    tag().props.onPress(); screen.render();
+    and().props.onPress(); screen.render();
+    const control = await connectPlayer(screen, "youtube");
+    control.position = 12;
+    await poll(screen);
+    const player = screen.find(node => node.type === "YoutubePlayer").props.ref.current;
+    const seeks = [...control.seeks];
+
+    for (const [tagSize, fontSize, paddingHorizontal, paddingVertical, marginRight] of [
+      ["large", 14, 16, 10, 10], ["medium", 12, 6, 4, 4], ["small", 9, 4, 3, 3],
+    ]) {
+      screen.updateProps({ tagSize }); screen.render(); await poll(screen);
+      assert.equal(tag().props.accessibilityState.selected, true);
+      assert.equal(and().props.accessibilityState.checked, true);
+      assert.equal(Object.assign({}, ...tag().children[0].props.style.filter(Boolean)).fontSize, fontSize);
+      const style = Object.assign({}, ...tag().props.style.flat(Infinity).filter(Boolean));
+      assert.equal(style.paddingHorizontal, paddingHorizontal);
+      assert.equal(style.paddingVertical, paddingVertical);
+      assert.equal(style.marginRight, marginRight);
+      assert.equal(screen.find(node => node.type === "YoutubePlayer").props.ref.current, player);
+      assert.equal(control.position, 12);
+      assert.deepEqual(control.seeks, seeks);
+    }
+    dimensions = { width: 844, height: 390 };
+    screen.updateProps({ tagSize: "small" }); screen.render();
+    const landscapeStyle = Object.assign({}, ...tag().props.style.flat(Infinity).filter(Boolean));
+    assert.equal(landscapeStyle.paddingHorizontal, 3);
+    assert.equal(landscapeStyle.minWidth, 30);
+    assert.equal(landscapeStyle.minHeight, 28);
+    assert.equal(landscapeStyle.maxWidth, "95%");
+  });
+}
+
 async function chooseSpeed(screen, kind, control, rate) {
   speedButton(screen).props.onPress(); screen.render();
   const option = screen.find((node) => node.props?.accessibilityLabel === `再生速度 ${rate}倍`);
@@ -687,13 +736,17 @@ for (const os of ["android", "ios"]) {
       screen.unmount();
     });
   }
-  test(`${os}: viewing keeps search below the tabs while the note picker preserves scene selection`, async () => {
+  test(`${os}: landscape viewing simplifies the tag controls and playlist while the note picker preserves selection`, async () => {
     let dimensions = { width: 390, height: 844 };
     const highlightHistory = { hasMore: true, loadMore() {} };
-    const screen = mountNote(os, { ...viewingPlaybackFixture("native"),
+    const fixture = viewingPlaybackFixture("native");
+    fixture.projects[0].date = "2026/12/01";
+    fixture.projects[0].tags[0].user = "テスト投稿者";
+    const screen = mountNote(os, { ...fixture,
       userProfiles: { member: { uid: "member", role: "owner" } }, highlightHistory, history: { hasMore: true }, windowDimensions: () => dimensions });
     screen.render(); await connectPlayer(screen, "native");
-    for (dimensions of [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 390, height: 844 }]) {
+    for (dimensions of [{ width: 390, height: 844 }, { width: 750, height: 270 }, { width: 390, height: 844 }]) {
+      const landscape = dimensions.width > dimensions.height;
       screen.updateProps({}); screen.render();
       const showPlaylist = screen.find((node) => node.props?.accessibilityLabel === "プレイリストを表示");
       if (showPlaylist) { showPlaylist.props.onPress(); screen.render(); }
@@ -703,7 +756,40 @@ for (const os of ["android", "ios"]) {
       assert.equal(screen.find((node) => node.type === "HistoryLoadingControls"), null, "the player must not reserve space for list pagination");
       const content = screen.find((node) => node.type === "View" && node.props.style?.[0]?.padding === 15 && node.props.style[0].flex === 1);
       assert.equal(flattenStyle(content.props.style).paddingTop, 0);
-      assert.ok(screen.find((node) => node.type === "Text" && node.children.join("") === "検索条件:"));
+      const text = (value) => screen.find((node) => node.type === "Text" && node.children.join("").includes(value));
+      assert.equal(Boolean(text("検索条件:")), !landscape);
+      assert.equal(Boolean(text("2026/12/01")), !landscape);
+      assert.equal(Boolean(text("by テスト投稿者")), !landscape);
+      assert.ok(text(" 〜 "), "playlist cards retain the clip times");
+      const mode = screen.find((node) => node.props?.accessibilityLabel?.startsWith("再生モード："));
+      assert.equal(flattenStyle(mode.children[0].props.style).fontSize, landscape ? 11 : 13);
+      const clipCard = screen.find((node) => node.type === "TouchableOpacity" && node.props.key === "video_a");
+      const cardStyle = flattenStyle(clipCard.props.style);
+      const numberStyle = flattenStyle(clipCard.children[0].props.style);
+      assert.equal(cardStyle.paddingVertical ?? cardStyle.padding, landscape ? 5 : 12);
+      assert.equal(cardStyle.marginBottom, landscape ? 4 : 8);
+      assert.equal(numberStyle.width, landscape ? "auto" : 20);
+      assert.equal(numberStyle.marginRight, landscape ? 5 : 15);
+      const group = screen.find((node) => node.props?.accessibilityLabel === "タグの検索条件");
+      const toolbar = screen.find((node) => node.children?.includes(group));
+      const sizeButton = toolbar.children[toolbar.children.indexOf(group) + 1];
+      assert.equal(sizeButton.type.name, "VideoTagSizeButton");
+      const toolbarStyle = flattenStyle(toolbar.props.style);
+      assert.equal(toolbarStyle.flexDirection, "row");
+      assert.equal(toolbarStyle.flexWrap, landscape ? "nowrap" : "wrap");
+      assert.equal(flattenStyle(sizeButton.props.style).flexShrink, landscape ? 1 : undefined);
+      for (const option of group.children) {
+        assert.equal(flattenStyle(option.props.style).paddingHorizontal, 7);
+        assert.equal(flattenStyle(option.children[0].props.style).fontSize, landscape ? 10 : 12);
+        if (landscape) assert.equal(flattenStyle(option.props.style).flex, undefined);
+      }
+      const tag = screen.find((node) => node.props?.accessibilityRole === "button" && node.children?.[0]?.children?.[0] === "得点");
+      assert.ok(tag);
+      if (landscape) {
+        const tagList = screen.find((node) => node.type === "ScrollView" && screen.find((child) => child === tag, node));
+        assert.equal(tagList.props.horizontal, false);
+        assert.equal(flattenStyle(tagList.props.style).minHeight, 28);
+      }
       assert.ok(speedButton(screen));
     }
     screen.find((node) => node.props?.accessibilityRole === "tab" && node.props.accessibilityLabel === "動画閲覧").props.onPress(); screen.render();

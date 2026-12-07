@@ -34,6 +34,7 @@ import { CommonActions, useIsFocused } from "@react-navigation/native";
 import { subscribeHistoryDocument, subscribeProjectsByIds } from "../services/historyDataService";
 import HistoryLoadingControls from "../components/HistoryLoadingControls";
 import GuideHelpLink from "../components/GuideHelpLink";
+import { getCompactTagLayout, useVideoTagSize, VideoTagSizeButton } from "../components/VideoTagSize";
 import YoutubeUploadPanel, { YoutubeConnectionControl } from "../components/YoutubeUploadPanel";
 import { canUpload, getUploadedVideoUrl, loadUploadRegistration, saveUploadedProject } from "../services/youtubeUploadService";
 import VideoViewingRegistrationModal, { ViewingProjectPicker } from "../components/VideoViewingRegistrationModal";
@@ -276,6 +277,7 @@ const ProjectListScreen = ({
   }, [activeTeamId, currentUserUid, userRole, canUploadVideos, canEditTags, focused]);
 
   const notePicker = route?.params?.notePicker;
+  const { size: tagSize } = useVideoTagSize();
   const useScrollableNotePicker = Boolean(notePicker) && NOTE_PICKER_SCROLL_LAYOUT;
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const [noteSelection, setNoteSelection] = useState([]);
@@ -298,6 +300,7 @@ const ProjectListScreen = ({
   const { width, height } = useWindowDimensions();
   // The scrolling picker keeps a single column in either device orientation.
   const isLandscape = width > height && !useScrollableNotePicker;
+  const compactTags = notePicker ? null : getCompactTagLayout(tagSize, { viewing: true, landscape: isLandscape });
 
   const [isSideUiVisible, setIsSideUiVisible] = useState(false);
   const [videoTagVisible, setVideoTagVisible] = useState(true);
@@ -1942,21 +1945,22 @@ const ProjectListScreen = ({
         style={[
           styles.searchModeContainer,
           isLandscape && styles.fsSearchModeContainer,
+          !notePicker && !isLandscape && styles.searchModeWithSize,
         ]}
       >
-        <Text
-          style={[
-            styles.searchModeLabel,
-            isLandscape && styles.fsSearchModeLabel,
-          ]}
-        >
+        {!isLandscape && <Text style={[styles.searchModeLabel, !notePicker && styles.viewingSearchLabel]}>
           検索条件:
-        </Text>
-        <View style={[styles.toggleGroup, isLandscape && styles.fsToggleGroup]}>
+        </Text>}
+        <View style={[styles.toggleGroup, isLandscape && styles.fsToggleGroup, !notePicker && !isLandscape && styles.viewingSearchToggleGroup]}
+          accessibilityRole="radiogroup" accessibilityLabel="タグの検索条件">
           <TouchableOpacity
+            accessibilityRole="radio"
+            accessibilityLabel={isLandscape ? "OR（いずれか）" : undefined}
+            accessibilityState={{ checked: searchMode === "OR" }}
             style={[
               styles.toggleBtn,
               isLandscape && styles.fsToggleBtn,
+              !notePicker && !isLandscape && styles.viewingSearchToggle,
               searchMode === "OR" &&
                 (isLandscape
                   ? styles.fsToggleBtnActive
@@ -1982,9 +1986,13 @@ const ProjectListScreen = ({
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
+            accessibilityRole="radio"
+            accessibilityLabel={isLandscape ? "AND（すべて含む）" : undefined}
+            accessibilityState={{ checked: searchMode === "AND" }}
             style={[
               styles.toggleBtn,
               isLandscape && styles.fsToggleBtn,
+              !notePicker && !isLandscape && styles.viewingSearchToggle,
               searchMode === "AND" &&
                 (isLandscape
                   ? styles.fsToggleBtnActive
@@ -2010,12 +2018,13 @@ const ProjectListScreen = ({
             </Text>
           </TouchableOpacity>
         </View>
+        {!notePicker && <VideoTagSizeButton dark={isLandscape} style={isLandscape ? styles.fsTagSizeButton : undefined} />}
       </View>
 
       <ScrollView
         horizontal={!isLandscape}
         showsHorizontalScrollIndicator={false}
-        style={isLandscape ? styles.fsTagScroll : undefined}
+        style={isLandscape ? [styles.fsTagScroll, availableTags.length > 0 && styles.fsTagScrollWithTags] : undefined}
       >
         <View
           style={
@@ -2033,12 +2042,20 @@ const ProjectListScreen = ({
                   styles.summaryTagBtn,
                   isSelected && styles.summaryTagBtnActive,
                   isLandscape && { marginBottom: 10 },
+                  compactTags && [compactTags.button, {
+                    marginRight: compactTags.gap,
+                    marginBottom: isLandscape ? compactTags.gap : 0,
+                    maxWidth: isLandscape ? "95%" : Math.max(34, width - 40),
+                  }],
                 ]}
+                accessibilityRole="button"
+                accessibilityState={{ selected: isSelected }}
                 onPress={() => handleToggleTag(tag)}
               >
                 <Text
                   style={[
                     styles.summaryTagBtnText,
+                    compactTags?.text,
                     isSelected && styles.summaryTagBtnTextActive,
                   ]}
                 >
@@ -2194,6 +2211,7 @@ const ProjectListScreen = ({
     </View>
   );
 
+  const compactViewingPlaylist = isLandscape && !notePlayback && !notePicker;
   const renderPlaylist = () => (
     <View style={scrollNotePickerDetail ? undefined : { flex: 1, minHeight: 0 }}>
       <PlaylistBody
@@ -2225,6 +2243,7 @@ const ProjectListScreen = ({
             key={`${clip.projectId}_${clip.id}`}
             style={[
               styles.clipCard,
+              compactViewingPlaylist && styles.fsViewingClipCard,
               { flex: 1 },
               currentClipIndex === index && styles.clipCardActive,
             ]}
@@ -2235,6 +2254,7 @@ const ProjectListScreen = ({
             <Text
               style={[
                 styles.clipCardNumber,
+                compactViewingPlaylist && styles.fsViewingClipCardNumber,
                 currentClipIndex === index && { color: "#0077cc" },
               ]}
             >
@@ -2245,6 +2265,7 @@ const ProjectListScreen = ({
                 <Text
                   style={[
                     styles.clipCardTitle,
+                    compactViewingPlaylist && styles.fsViewingClipCardTitle,
                     currentClipIndex === index && { color: "#0077cc" },
                   ]}
                   numberOfLines={1}
@@ -2257,7 +2278,7 @@ const ProjectListScreen = ({
               </View>
               <Text style={styles.clipCardSub}>
                 ⏱ {formatTime(clip.start)} 〜 {formatTime(clip.end)}
-                {!notePlayback && ` / ${clip.date} / by ${clip.user}`}
+                {!isLandscape && !notePlayback && ` / ${clip.date} / by ${clip.user}`}
               </Text>
               {notePlayback && <Text style={{ marginTop: 6, color: "#333" }}>{clip.comment || "コメントなし"}</Text>}
               {notePlayback && !clip.url && <Text style={{ color: COLORS.danger, marginTop: 4 }}>元動画が利用できないため再生できません</Text>}
@@ -2288,7 +2309,8 @@ const ProjectListScreen = ({
           }
           accessibilityHint="タップすると次の再生モードに切り替わります"
         >
-          <Text style={[styles.summaryTabBtnText, styles.summaryTabBtnTextActive]}>
+          <Text style={[styles.summaryTabBtnText, styles.summaryTabBtnTextActive,
+            compactViewingPlaylist && styles.fsViewingPlaybackModeText]}>
             {{ single: notePlayback ? "1場面リピート" : "1タグリピート", all: "全体リピート", stop: "最後で終了" }[playbackMode]}
           </Text>
         </TouchableOpacity>
@@ -3093,6 +3115,10 @@ const styles = StyleSheet.create({
     marginBottom: 12,
     paddingHorizontal: 5,
   },
+  searchModeWithSize: { flexWrap: "wrap", justifyContent: "space-between", columnGap: 6, rowGap: 4, paddingHorizontal: 0 },
+  viewingSearchToggleGroup: { maxWidth: "100%" },
+  viewingSearchLabel: { marginRight: 0 },
+  viewingSearchToggle: { flexShrink: 1, paddingHorizontal: 7 },
   searchModeLabel: {
     fontSize: 13,
     fontWeight: "bold",
@@ -3269,38 +3295,39 @@ const styles = StyleSheet.create({
   fsTagSelectorWrapper: {
     maxHeight: "45%",
     borderBottomWidth: 0,
-    paddingBottom: 10,
+    paddingTop: 4,
+    paddingBottom: 4,
     paddingHorizontal: 0,
   },
-  fsTagScroll: {
-    flexShrink: 1,    
-  },
+  fsTagScroll: { flexShrink: 1 },
+  fsTagScrollWithTags: { minHeight: 28 },
 
   fsSearchModeContainer: {
-    flexDirection: "column",
-    alignItems: "stretch",
+    flexWrap: "nowrap",
+    gap: 4,
     backgroundColor: "transparent",
     padding: 0,
-    marginBottom: 10,
-  },
-  fsSearchModeLabel: {
-    color: "#cbd5e1",
-    marginBottom: 5,
-    marginLeft: 0,
+    marginBottom: 4,
   },
   fsToggleGroup: {
     backgroundColor: "#334155",
-    flexDirection: "row",
+    padding: 2,
   },
+  fsTagSizeButton: { alignSelf: "center", flexShrink: 1, minWidth: 0 },
   fsToggleBtn: {
-    flex: 1,
+    minWidth: 32,
+    minHeight: 28,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
     alignItems: "center",
+    justifyContent: "center",
   },
   fsToggleBtnActive: {
     backgroundColor: "#0077cc",
   },
   fsToggleText: {
     color: "#94a3b8",
+    fontSize: 10,
   },
   fsToggleTextActive: {
     color: "#fff",
@@ -3356,6 +3383,7 @@ const styles = StyleSheet.create({
   summaryTabBtnActive: { backgroundColor: "#0077cc" },
   summaryTabBtnText: { fontSize: 13, color: "#555", fontWeight: "bold" },
   summaryTabBtnTextActive: { color: "#fff" },
+  fsViewingPlaybackModeText: { fontSize: 11 },
 
   playlistSub: { fontSize: 12, color: "#888", marginBottom: 10 },
   playlistScroll: {
@@ -3375,6 +3403,7 @@ const styles = StyleSheet.create({
     elevation: 1,
   },
   clipCardActive: { borderColor: "#0077cc", backgroundColor: "#e6f2ff" },
+  fsViewingClipCard: { paddingVertical: 5, marginBottom: 4 },
   clipCardNumber: {
     fontSize: 16,
     fontWeight: "bold",
@@ -3383,6 +3412,7 @@ const styles = StyleSheet.create({
     width: 20,
     textAlign: "center",
   },
+  fsViewingClipCardNumber: { width: "auto", minWidth: 16, marginRight: 5 },
   clipCardTitle: {
     fontSize: 14,
     fontWeight: "bold",
@@ -3390,6 +3420,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
     flex: 1,
   },
+  fsViewingClipCardTitle: { marginBottom: 1 },
   clipCardSub: { fontSize: 12, color: "#666" },
   playingIcon: {
     fontSize: 12,

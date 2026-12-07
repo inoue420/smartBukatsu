@@ -54,6 +54,64 @@ const native = (os = "android", alerts = []) => new Proxy({ StyleSheet: { create
   Platform: { OS: os }, useWindowDimensions: () => ({ width: 390, height: 844 }), Keyboard: { dismiss: idle }, Alert: { alert: (...args) => alerts.push(args) },
 }, { get: (target, name) => target[name] ?? name });
 
+function loadTagSizes(h, storage = {}, getSizeOverride) {
+  return load("src/components/VideoTagSize.js", {
+    react: { ...h.react, useSyncExternalStore(subscribe, getSnapshot) {
+      const [value, setValue] = h.react.useState(getSnapshot);
+      h.react.useEffect(() => subscribe(() => setValue(getSnapshot())), [subscribe, getSnapshot]);
+      return getSizeOverride ? getSizeOverride() : value;
+    } },
+    "react-native": native(),
+    "@react-native-async-storage/async-storage": { getItem: async () => null, setItem: async () => {}, ...storage },
+  });
+}
+
+test("video tag size defaults to large, restores a saved choice, and ignores an unknown saved value", async () => {
+  for (const saved of [null, "small", "constructor"]) {
+    const h = hooks();
+    const { useVideoTagSize } = loadTagSizes(h, { getItem: async () => saved });
+    h.mount(useVideoTagSize);
+    assert.equal(h.tree.size, "large");
+    await tick(); h.render();
+    assert.equal(h.tree.size, saved === "small" ? "small" : "large");
+  }
+});
+
+test("a late tag size read cannot override a selection, and rapid changes persist in order", async () => {
+  const h = hooks();
+  const read = deferred(), firstWrite = deferred(), writes = [];
+  let reads = 0;
+  const { useVideoTagSize } = loadTagSizes(h, {
+    getItem: () => { reads++; return read.promise; },
+    setItem: (_key, size) => { writes.push(size); return size === "medium" ? firstWrite.promise : Promise.resolve(); },
+  });
+  h.mount(() => [useVideoTagSize(), useVideoTagSize()]);
+  assert.equal(reads, 1);
+  h.tree[0].cycleSize();
+  h.render();
+  assert.equal(h.tree[1].size, "medium");
+  h.tree[1].cycleSize();
+  h.tree[1].cycleSize();
+  read.resolve("small");
+  await tick(); h.render();
+  assert.deepEqual(h.tree.map(value => value.size), ["large", "large"]);
+  assert.deepEqual(writes, ["medium"]);
+  firstWrite.resolve(); await tick();
+  assert.deepEqual(writes, ["medium", "small", "large"]);
+});
+
+test("the tag size button cycles large to medium to small and back to large", () => {
+  const h = hooks();
+  const { VideoTagSizeButton } = loadTagSizes(h);
+  h.mount(() => VideoTagSizeButton({}));
+  for (const [current, next] of [["大", "中"], ["中", "小"], ["小", "大"]]) {
+    const control = button(h, `タグサイズ ${current}`);
+    assert.equal(control.accessibilityHint, `タグサイズを「${next}」に切り替えます`);
+    control.onPress(); h.render();
+    assert.equal(button(h, `タグサイズ ${next}`).accessibilityLabel, `タグサイズ ${next}`);
+  }
+});
+
 test("guidance respects existing create/add roles and visible tags, including legacy ownership", () => {
   for (const role of ["owner", "admin", "staff", "captain", "member", "guardian", "alumni", "unknown"]) {
     for (const allowed of [false, true]) {
@@ -208,13 +266,16 @@ function screenEnvironment(name, { role = "owner", registration = { status: "rea
   const h = hooks(), navigationCalls = [], alerts = [], writes = [], historyRequests = [], adAttempts = [];
   const projectLists = [];
   let focused = true, teamId = "team";
+  let dimensions = { width: 390, height: 844, fontScale: 1 }, tagSize = "large";
+  const screenNative = native(os, alerts);
+  screenNative.useWindowDimensions = () => dimensions;
   const v = video("a", { tags: [{ id: "t", label: "得点", videoTime: 10, status: "private", uid: "self", user: "監督" }] });
   const props = { route: { params: { project: v, userRole: role, ...params } }, navigation: {
     navigate: (...args) => navigationCalls.push(args), setParams: value => Object.assign(props.route.params, value), goBack: idle,
   }, currentUser: "監督", currentUserUid: "self", projects: [v], userProfiles: { self: { uid: "self", role } }, tagGroups: [],
   setProjects: projects => projectLists.push(projects) };
   const modules = {
-    react: h.react, "react-native": native(os, alerts), "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
+    react: h.react, "react-native": screenNative, "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
     "expo-av": { Video: "Video", ResizeMode: { CONTAIN: "contain" } }, "expo-clipboard": clipboard,
     "react-native-youtube-iframe": { __esModule: true, default: "YoutubePlayer" },
     "expo-screen-orientation": { unlockAsync: async () => {}, lockAsync: async () => {}, OrientationLock: {} },
@@ -232,6 +293,7 @@ function screenEnvironment(name, { role = "owner", registration = { status: "rea
     "../services/historyDataService": { subscribeProjectsByIds: (_team, _ids, next) => { next([v]); return idle; }, subscribeHistoryDocument: (team, _name, id, next) => { historyRequests.push({ team, id, next }); return idle; } },
     "../components/HistoryLoadingControls": { __esModule: true, default: "HistoryLoadingControls" },
     "../components/GuideHelpLink": { __esModule: true, default: "GuideHelpLink" },
+    "../components/VideoTagSize": loadTagSizes(h, {}, () => tagSize),
     "../components/VideoViewingRegistrationModal": { __esModule: true, default: "ViewingModal", ViewingProjectPicker: "ViewingPicker" },
     "../services/firestoreService": {
       createProject: async (...args) => { writes.push({ kind: "video-create", args }); },
@@ -248,8 +310,43 @@ function screenEnvironment(name, { role = "owner", registration = { status: "rea
   }).default;
   h.mount(() => component(props)); return { h, props, navigationCalls, alerts, writes, historyRequests, adAttempts, projectLists,
     setTeam(value) { teamId = value; h.render(); h.render(); },
+    setDimensions(value) { dimensions = value; h.render(); },
+    setTagSize(value) { tagSize = value; h.render(); },
     setFocused(value) { focused = value; h.render(); h.render(); }, render() { h.render(); return h.render(); } };
 }
+
+test("tagging keeps the pending selection and fits compact buttons to their text in landscape", () => {
+  const e = screenEnvironment("ProjectDetailScreen");
+  const tag = () => walk(e.h.tree, node => node.type === "TouchableOpacity" && textOf(node) === "得点")[0];
+  const tagStyle = () => Object.assign({}, ...tag().props.style.flat(Infinity).filter(Boolean));
+  tag().props.onPress(); e.render();
+  for (const [size, fontSize, paddingHorizontal, paddingVertical, marginRight] of [
+    ["large", 13, 15, 10, 10], ["medium", 11, 6, 4, 4], ["small", 9, 4, 3, 3],
+  ]) {
+    e.setTagSize(size);
+    assert.equal(tag().props.accessibilityState.selected, true);
+    assert.equal(Object.assign({}, ...tag().children[0].props.style.filter(Boolean)).fontSize, fontSize);
+    assert.equal(tagStyle().paddingHorizontal, paddingHorizontal);
+    assert.equal(tagStyle().paddingVertical, paddingVertical);
+    assert.equal(tagStyle().marginRight, marginRight);
+    assert.ok(button(e.h, "「得点」で記録する"));
+  }
+  e.setDimensions({ width: 800, height: 360, fontScale: 1 });
+  e.setTagSize("large");
+  assert.equal(tagStyle().width, "48%");
+  e.setTagSize("medium");
+  assert.equal(tagStyle().width, "auto");
+  assert.equal(tagStyle().paddingHorizontal, 4);
+  e.setTagSize("small");
+  assert.equal(tagStyle().width, "auto");
+  assert.equal(tagStyle().maxWidth, "98%");
+  assert.equal(tagStyle().paddingHorizontal, 3);
+  assert.equal(tagStyle().minHeight, 28);
+  assert.equal(tagStyle().minWidth, 30);
+  e.setDimensions({ width: 800, height: 360, fontScale: 1.5 });
+  assert.equal(tagStyle().width, "48%");
+  assert.equal(tag().props.accessibilityState.selected, true);
+});
 for (const metroDevelopment of [false, true]) test(`upload review and verification preview (Metro development: ${metroDevelopment})`, async () => {
   const h = hooks(), sent = [], operations = [], records = [], opened = [];
   const constants = { expoConfig: { scheme: "smartbukatsu" } };
