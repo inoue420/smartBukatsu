@@ -46,7 +46,7 @@ function screenHarness(screen = "CalendarScreen", changes = {}, overrides = {}, 
     ...changes };
   auth = { ...auth, user: { uid: props.currentUserUid }, role: Object.values(props.userProfiles).find((profile) => profile.uid === props.currentUserUid)?.role };
   const services = { getUserTeams: async () => [], getTeamInviteCode: async () => "synthetic", subscribeTeamData: () => idle,
-    submitClubEventAbsence: async (...args) => { writes.push(["send", ...args]); return { added: true, comment: { id: "sent", uid: args[5] ? "" : args[2], ...(args[5] ? { childId: args[5] } : {}), user: "Same name", text: args[4] } }; },
+    submitClubEventAbsence: async (...args) => { writes.push(["send", ...args]); return { added: true, comment: { id: "sent", uid: args[5] ? "" : args[2], ...(args[5] ? { childId: args[5] } : {}), user: "Same name", text: args[4], reportType: args[6] } }; },
     removeClubEventAbsenceComment: async (...args) => { writes.push(["cancel", ...args]); return { removed: true }; },
     setGuardianChildren: async (...args) => { writes.push(["link", ...args]); return {}; }, ...overrides };
   services.createManualAbsenceChildId ||= () => "manual-draft";
@@ -88,8 +88,9 @@ function screenHarness(screen = "CalendarScreen", changes = {}, overrides = {}, 
     change(values, authValues = {}) { props = { ...props, ...values }; auth = { ...auth, ...authValues }; h.update(); },
     button(label) { return h.find((node) => node.type === "TouchableOpacity" && h.text(node) === label); },
     byLabel(label) { return h.find((node) => node.props?.accessibilityLabel === label); },
-    input() { return h.find((node) => node.type === "TextInput" && node.props.placeholder === "例: 体調不良のため欠席します"); },
-    open() { const button = this.button("不参加連絡"); assert.ok(button); button.props.onPress(); h.render(); } };
+    input() { return this.byLabel("コメント欄"); },
+    selectType(label) { this.byLabel(label).props.onPress(); h.render(); },
+    open() { const button = this.button("遅刻・欠席連絡"); assert.ok(button); button.props.onPress(); h.render(); } };
 }
 
 test("settings show the hours only for zero days and save both values together", async () => {
@@ -137,12 +138,50 @@ test("the calendar displays the previous-day JST cutoff and rechecks it on send"
   });
   s.setTime(deadline - 1);
   s.open();
-  assert.match(s.h.text(s.h.render()), /受付締切 1月9日\s*23:00（日本時間）/);
+  assert.match(s.byLabel("欠席").props.accessibilityHint, /受付締切 1月9日\s*23:00（日本時間）/);
+  assert.match(s.byLabel("遅刻").props.accessibilityHint, /受付締切 1月10日\s*05:00（日本時間）/);
   s.input().props.onChangeText("Synthetic absence");
   s.h.render();
+  assert.equal(s.button("送信").props.disabled, true);
+  s.selectType("欠席");
   const send = s.button("送信");
   assert.equal(send.props.disabled, false);
   s.setTime(deadline);
+  await send.props.onPress();
+  s.h.render();
+  assert.equal(s.writes.length, 0);
+  assert.equal(s.alerts.at(-1)[0], "受付期限終了");
+  assert.equal(s.button("送信").props.disabled, true);
+  assert.equal(s.byLabel("欠席").props.disabled, true);
+  assert.equal(s.byLabel("遅刻").props.disabled, false);
+  s.selectType("遅刻");
+  s.input().props.onChangeText(" ");
+  s.h.render();
+  assert.equal(s.button("送信").props.disabled, true);
+  s.input().props.onChangeText("Synthetic delay");
+  s.h.render();
+  await s.button("送信").props.onPress();
+  s.h.render();
+  assert.equal(s.writes[0][7], "late");
+  s.h.unmount();
+});
+
+test("late reports close at the selected day's exact start time", async () => {
+  const date = "2099-01-10";
+  const start = Date.parse("2099-01-10T05:00:00+09:00");
+  const s = screenHarness("CalendarScreen", {
+    currentUserUid: "child", currentUser: "Same name",
+    clubEvents: [{ id: "event", date, status: "active", startTime: "18:00",
+      timeSchedules: { [date]: { start: "05:00" } }, absenceComments: [] }],
+  });
+  s.setTime(start - 1);
+  s.open();
+  s.selectType("遅刻");
+  s.input().props.onChangeText("Synthetic delay");
+  s.h.render();
+  const send = s.button("送信");
+  assert.equal(send.props.disabled, false);
+  s.setTime(start);
   await send.props.onPress();
   s.h.render();
   assert.equal(s.writes.length, 0);
@@ -151,18 +190,68 @@ test("the calendar displays the previous-day JST cutoff and rechecks it on send"
   s.h.unmount();
 });
 
+test("the selected date's list labels new late and legacy absence reports", () => {
+  const date = "2099-01-10";
+  const s = screenHarness("CalendarScreen", {
+    clubEvents: [{
+      id: "event", date, status: "active", selectedDates: [date, "2099-01-11"],
+      absenceComments: [
+        { id: "legacy", uid: "child", user: "Legacy member", date, text: "Synthetic absence" },
+        { id: "late", uid: "sibling", user: "Late member", date, reportType: "late", text: "Synthetic delay" },
+        { id: "other-day", uid: "child", user: "Other day", date: "2099-01-11", reportType: "late" },
+      ],
+    }],
+  });
+  const listButton = s.byLabel("遅刻・欠席 2件の一覧を確認");
+  listButton.props.onPress();
+  const list = s.h.text(s.h.render());
+  assert.match(list, /遅刻・欠席者一覧/);
+  assert.match(list, /Legacy member（欠席）.*Synthetic absence/);
+  assert.match(list, /Late member（遅刻）.*Synthetic delay/);
+  assert.doesNotMatch(list, /Other day/);
+  s.h.unmount();
+});
+
+test("an open attendance list switches to counts when details are hidden", () => {
+  const date = "2099-01-10";
+  const s = screenHarness("CalendarScreen", {
+    clubEvents: [{
+      id: "event", date, status: "active",
+      absenceComments: [{
+        id: "late", uid: "child", user: "Synthetic child", date, reportType: "late",
+        text: "Synthetic delay", submittedBy: { uid: "parent2", user: "Synthetic proxy" },
+      }],
+    }],
+  });
+  s.byLabel("遅刻・欠席 1件の一覧を確認").props.onPress();
+  s.h.render();
+  const listText = () => s.h.text(s.h.find((node) => node.type === "Modal" && node.props.visible));
+  assert.match(listText(), /Synthetic child（遅刻）.*Synthetic proxy.*Synthetic delay/);
+
+  s.change({ absenceDetailsVisible: false });
+  assert.match(listText(), /遅刻・欠席 1件/);
+  assert.doesNotMatch(listText(), /Synthetic child|（遅刻）|Synthetic proxy|Synthetic delay/);
+  assert.equal(s.byLabel("遅刻・欠席 1件").props.disabled, true);
+
+  s.change({ absenceDetailsVisible: true });
+  assert.match(listText(), /Synthetic child（遅刻）.*Synthetic proxy.*Synthetic delay/);
+  s.h.unmount();
+});
+
 for (const os of ["android", "ios"]) test(`${os}: parent chooses a child by UID, sends once and sees proxy attribution`, async () => {
   const s = screenHarness("CalendarScreen", {}, {}, os); s.open();
   assert.equal(s.button("送信").props.disabled, true);
   const radios = [];
   for (const uid of ["child", "sibling"]) {
-    const radio = s.h.find((node) => node.props?.accessibilityRole === "radio" && !radios.includes(node));
+    const radio = s.h.find((node) => node.props?.accessibilityLabel === "Same nameの遅刻・欠席連絡" && !radios.includes(node));
     assert.ok(radio); radios.push(radio);
   }
-  radios[1].props.onPress(); s.h.render(); s.input().props.onChangeText("Synthetic sibling absence"); s.h.render();
+  radios[1].props.onPress(); s.h.render(); s.selectType("欠席");
+  s.input().props.onChangeText("Synthetic sibling absence"); s.h.render();
   assert.equal(s.button("送信").props.disabled, false);
   await s.button("送信").props.onPress(); s.h.render();
   assert.equal(s.writes[0][3], "sibling"); assert.equal(s.writes[0][4], "2099-01-10");
+  assert.equal(s.writes[0][7], "absence");
   assert.equal(s.writes.length, 1); assert.equal(s.input().props.value, "");
   const comments = [{ id: "proxy", uid: "child", user: "Same name", text: "Synthetic reason", submittedBy: { uid: "parent2", user: "Parent2" } }];
   s.change({ clubEvents: [{ id: "event", date: "2099-01-10", status: "active", absenceComments: comments }] });
@@ -174,7 +263,7 @@ test("child choices display every assigned group while retaining legacy grade co
     Child: { ...s.profiles.Child, grade: "1年生", grades: ["1年生", "Aチーム"] },
     Sibling: { ...s.profiles.Sibling, grade: "2年生" },
   } }); s.open();
-  assert.match(s.h.text(s.byLabel("Same nameの不参加連絡")), /1年生 \/ Aチーム/);
+  assert.match(s.h.text(s.byLabel("Same nameの遅刻・欠席連絡")), /1年生 \/ Aチーム/);
   assert.match(s.h.text(s.h.render()), /2年生/);
   s.h.unmount();
 });
@@ -182,14 +271,15 @@ test("child choices display every assigned group while retaining legacy grade co
 test("one linked child is automatically selected; no valid child hides the report entry point", () => {
   const s = screenHarness();
   s.change({ userProfiles: { ...s.profiles, Parent: { ...s.profiles.Parent, childUids: ["child"] } } }); s.open();
-  assert.equal(s.byLabel("Same nameの不参加連絡").props.accessibilityState.checked, true);
+  assert.equal(s.byLabel("Same nameの遅刻・欠席連絡").props.accessibilityState.checked, true);
   s.change({ userProfiles: { ...s.profiles, Parent: { ...s.profiles.Parent, childUids: [] } } });
-  assert.equal(s.button("送信").props.disabled, true); assert.equal(s.button("不参加連絡"), null); s.h.unmount();
+  assert.equal(s.button("送信").props.disabled, true); assert.equal(s.button("遅刻・欠席連絡"), null); s.h.unmount();
 });
 test("parent can cancel another linked parent's or child's report, even when details are hidden", async () => {
-  const comments = [{ id: "child-report", uid: "child", user: "Same name", text: "Synthetic", submittedBy: { uid: "parent2", user: "Parent2" } }];
+  const comments = [{ id: "child-report", uid: "child", user: "Same name", text: "Synthetic", reportType: "late", submittedBy: { uid: "parent2", user: "Parent2" } }];
   const s = screenHarness("CalendarScreen", { absenceDetailsVisible: false,
     clubEvents: [{ id: "event", date: "2099-01-10", status: "active", absenceComments: comments }] });
+  assert.equal(s.byLabel("遅刻・欠席 1件").props.disabled, true);
   s.open(); assert.ok(s.button("取り消す")); s.button("取り消す").props.onPress();
   await s.alerts.at(-1)[2].find((button) => button.text === "取り消す").onPress();
   assert.equal(s.writes[0][0], "cancel"); assert.equal(s.writes[0][3].id, "child-report"); s.h.unmount();
@@ -197,13 +287,14 @@ test("parent can cancel another linked parent's or child's report, even when det
 test("member keeps self-reporting without child controls and can cancel a parent's report for them", async () => {
   const s = screenHarness("CalendarScreen", { currentUserUid: "child", currentUser: "Same name",
     clubEvents: [{ id: "event", date: "2099-01-10", status: "active", absenceComments: [{ id: "proxy", uid: "child", user: "Same name", text: "Synthetic" }] }] });
-  s.open(); assert.equal(s.h.find((node) => node.props?.accessibilityRole === "radio"), null); assert.ok(s.button("取り消す"));
+  s.open(); assert.equal(s.byLabel("Same nameの遅刻・欠席連絡"), null); assert.ok(s.button("取り消す"));
+  s.selectType("欠席");
   s.input().props.onChangeText("Synthetic self absence"); s.h.render(); await s.button("送信").props.onPress();
   assert.equal(s.writes[0][3], "child"); s.h.unmount();
 });
 test("pending send blocks rapid duplicate taps and late completion cannot clear another team's draft", async () => {
   const pending = deferred(), calls = [], s = screenHarness("CalendarScreen", {}, { submitClubEventAbsence: (...args) => { calls.push(args); return pending.promise; } });
-  s.open(); s.byLabel("Same nameの不参加連絡").props.onPress(); s.h.render();
+  s.open(); s.byLabel("Same nameの遅刻・欠席連絡").props.onPress(); s.h.render(); s.selectType("欠席");
   s.input().props.onChangeText("Synthetic"); s.h.render(); const button = s.button("送信");
   const request = button.props.onPress(); await button.props.onPress(); assert.equal(calls.length, 1);
   s.change({}, { activeTeamId: "other-team" });
@@ -231,23 +322,24 @@ for (const os of ["android", "ios"]) test(`${os}: an unregistered child is selec
   const s = screenHarness("CalendarScreen", {}, {}, os);
   s.change({ userProfiles: { ...s.profiles, Parent: { ...s.profiles.Parent, childUids: [], manualChildren: [{ id: "child", name: "Manual child" }] } },
     clubEvents: [{ id: "event", date: "2099-01-10", status: "active", absenceComments: [{ id: "manual-report", uid: "", childId: "child", user: "Manual child", text: "Synthetic", submittedBy: { uid: "parent2", user: "Parent2" } }] }] });
-  s.open(); assert.equal(s.byLabel("Manual child（未登録）の不参加連絡").props.accessibilityState.checked, true);
+  s.open(); assert.equal(s.byLabel("Manual child（未登録）の遅刻・欠席連絡").props.accessibilityState.checked, true);
+  s.selectType("欠席");
   s.input().props.onChangeText("Synthetic manual absence"); s.h.render(); await s.button("送信").props.onPress(); s.h.render();
   assert.equal(s.writes[0][6], "child");
   s.button("取り消す").props.onPress(); await s.alerts.at(-1)[2].find((button) => button.text === "取り消す").onPress();
   assert.equal(s.writes[1][3].id, "manual-report");
   s.change({ userProfiles: { ...s.profiles, Parent: { ...s.profiles.Parent, childUids: [], manualChildren: [] } } });
-  assert.equal(s.button("不参加連絡"), null); assert.equal(s.button("取り消す"), null); s.h.unmount();
+  assert.equal(s.button("遅刻・欠席連絡"), null); assert.equal(s.button("取り消す"), null); s.h.unmount();
 });
 
 test("member and manual child with the same name and ID remain distinct calendar targets", async () => {
   const s = screenHarness();
   s.change({ userProfiles: { ...s.profiles, Parent: { ...s.profiles.Parent, childUids: ["child"], manualChildren: [{ id: "child", name: "Same name" }] } } });
-  s.open(); s.byLabel("Same name（未登録）の不参加連絡").props.onPress(); s.h.render();
-  assert.equal(s.byLabel("Same nameの不参加連絡").props.accessibilityState.checked, false);
+  s.open(); s.byLabel("Same name（未登録）の遅刻・欠席連絡").props.onPress(); s.h.render(); s.selectType("欠席");
+  assert.equal(s.byLabel("Same nameの遅刻・欠席連絡").props.accessibilityState.checked, false);
   s.input().props.onChangeText("Synthetic"); s.h.render(); await s.button("送信").props.onPress(); s.h.render();
   assert.equal(s.writes[0][6], "child");
-  s.byLabel("Same nameの不参加連絡").props.onPress(); s.h.render(); s.input().props.onChangeText("Synthetic member"); s.h.render();
+  s.byLabel("Same nameの遅刻・欠席連絡").props.onPress(); s.h.render(); s.input().props.onChangeText("Synthetic member"); s.h.render();
   await s.button("送信").props.onPress(); assert.equal(s.writes[1][3], "child"); assert.equal(s.writes[1][6], null); s.h.unmount();
 });
 
@@ -293,10 +385,12 @@ test("actual service sends a separate manual target and keeps older registered-o
     .filter((node) => names.has(node.declaration?.id?.name)).map((node) => source.slice(node.declaration.start, node.declaration.end)).join("\n");
   const calls = [], service = vm.runInThisContext(`(function(httpsCallable, cloudFunctions) { ${declarations}; return { submitClubEventAbsence, setGuardianChildren }; })`)(
     (region, name) => async (data) => { calls.push({ name, data }); return { data: { ok: true } }; }, "synthetic-functions");
-  await service.submitClubEventAbsence("team", "event", "parent", "2099-01-10", "Synthetic", "manual-child");
+  await service.submitClubEventAbsence("team", "event", "parent", "2099-01-10", "Synthetic", "manual-child", "late");
   assert.equal(calls[0].data.targetChildId, "manual-child"); assert.equal(Object.hasOwn(calls[0].data, "targetUid"), false);
+  assert.equal(calls[0].data.reportType, "late");
   await service.submitClubEventAbsence("team", "event", "child", "2099-01-10", "Synthetic");
   assert.equal(calls[1].data.targetUid, "child"); assert.equal(Object.hasOwn(calls[1].data, "targetChildId"), false);
+  assert.equal(Object.hasOwn(calls[1].data, "reportType"), false);
   await service.setGuardianChildren("team", "parent", ["child"]);
   assert.equal(Object.hasOwn(calls[2].data, "manualChildIds"), false);
   await service.setGuardianChildren("team", "parent", [], ["manual-child"], [{ id: "manual-child", name: "Synthetic" }]);

@@ -31,6 +31,16 @@ test("hour offsets apply to timed same-day schedules and may cross JST midnight"
   }
   assert.equal(absenceDeadline({ startTime: "00:00" }, date, 0, 2), Date.parse("2099-01-09T22:00:00+09:00"));
 });
+test("late deadline uses the selected day's start and falls back to the absence deadline without a start", () => {
+  const date = "2099-01-10";
+  const event = { startTime: "18:30", timeSchedules: { [date]: { start: "05:00" } } };
+  for (const days of [0, 3]) {
+    assert.equal(absenceDeadline(event, date, days, 6, "late"), Date.parse("2099-01-10T05:00:00+09:00"));
+    for (const untimed of [{}, { startTime: "25:00" }, { ...event, isAllDay: true }]) {
+      assert.equal(absenceDeadline(untimed, date, days, 6, "late"), absenceDeadline(untimed, date, days, 6));
+    }
+  }
+});
 test("invalid or unauthenticated requests fail before any database operation", async () => {
   const backend = createGuardianAbsenceBackend({ firestore: {}, FieldValue: {}, HttpsError });
   for (const method of ["setChildren", "submit", "cancel"]) {
@@ -48,6 +58,11 @@ test("invalid or unauthenticated requests fail before any database operation", a
   }
   for (const data of [{ date: "2099-02-30", text: "reason" }, { date: "2099-01-10", text: " " }, { date: "2099-01-10", text: "x".repeat(2001) }]) {
     await assert.rejects(backend.submit({ auth: { uid: "member" }, data: { teamId: "team", eventId: "event", ...data } }), (error) => error.code === "invalid-argument");
+  }
+  for (const reportType of [null, "", "other", 1]) {
+    await assert.rejects(backend.submit({ auth: { uid: "member" }, data: {
+      teamId: "team", eventId: "event", date: "2099-01-10", text: "Synthetic comment", reportType,
+    } }), (error) => error.code === "invalid-argument");
   }
 });
 

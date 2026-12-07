@@ -86,8 +86,15 @@ test("guardian linking, attendance, rules, lifecycle and concurrent writes on re
       assert.equal((await send("child", "child")).added, false);
       assert.equal((await send("parent2")).added, false);
       await events.doc("concurrent").set(commentData);
-      const results = await Promise.all([send("parent", "child", { eventId: "concurrent" }), send("parent2", "child", { eventId: "concurrent" }), send("parent", "sibling", { eventId: "concurrent" })]);
+      const results = await Promise.all([
+        send("parent", "child", { eventId: "concurrent", reportType: "absence" }),
+        send("parent2", "child", { eventId: "concurrent", reportType: "late" }),
+        send("parent", "sibling", { eventId: "concurrent" }),
+      ]);
       assert.equal(results.filter((result) => result.added).length, 2);
+      assert.equal(results[0].comment.id, results[1].comment.id);
+      assert.equal(results[0].comment.reportType, results[1].comment.reportType);
+      assert.equal(Object.hasOwn(results[2].comment, "reportType"), false);
       assert.equal((await events.doc("concurrent").get()).data().absenceComments.length, 2);
     });
     await t.test("other linked parent and child can cancel each other's report; unrelated member cannot", async () => {
@@ -166,6 +173,28 @@ test("guardian linking, attendance, rules, lifecycle and concurrent writes on re
       await call("cancel", "parent", { eventId: "deadline", commentId: selfReport.comment.id });
       clock = Date.parse("2099-01-01T00:00:00+09:00");
       await root.update({ absenceDeadlineDaysBefore: 3, absenceDeadlineHoursBeforeStart: admin.FieldValue.delete() });
+    });
+    await t.test("late reports stay open until the selected day's start and retain proxy cancellation", async () => {
+      const eventId = "late-deadline", date = "2099-01-10";
+      await events.doc(eventId).set({ ...commentData, timeSchedules: { [date]: { start: "05:00" } } });
+      const start = Date.parse(`${date}T05:00:00+09:00`);
+      const previousClock = clock;
+      try {
+        clock = start - 1;
+        const expired = (error) => error.code === "failed-precondition";
+        await assert.rejects(send("parent", "child", { eventId }), expired);
+        await assert.rejects(send("parent", "child", { eventId, reportType: "absence" }), expired);
+        const late = await send("parent", "child", { eventId, reportType: "late" });
+        assert.equal(late.comment.reportType, "late");
+        assert.equal(late.comment.submittedBy.uid, "parent");
+        assert.equal((await events.doc(eventId).get()).data().absenceComments[0].reportType, "late");
+        clock = start;
+        await assert.rejects(send("parent", "sibling", { eventId, reportType: "late" }), expired);
+        await denied(call("cancel", "other", { eventId, commentId: late.comment.id }));
+        assert.equal((await call("cancel", "parent2", { eventId, commentId: late.comment.id })).removed, true);
+      } finally {
+        clock = previousClock;
+      }
     });
     await t.test("unlinking immediately rejects new sends and cancellation even with stale UI data", async () => {
       const existing = await send("parent");
@@ -259,10 +288,12 @@ test("legacy app self-report compatibility preserves schedule, peer reports and 
     });
     await t.test("new parent API and old child app interoperate for duplicate checks and shared cancellation", async () => {
       const own = comment(); await events.doc("mixed").set(base); await legacyAdd(a, "mixed", own);
-      assert.equal((await invoke("submit", "parent", { eventId: "mixed", targetUid: "a", date, text: "Synthetic proxy" })).added, false);
+      assert.equal((await invoke("submit", "parent", { eventId: "mixed", targetUid: "a", date, text: "Synthetic proxy", reportType: "late" })).added, false);
       await invoke("cancel", "parent", { eventId: "mixed", commentId: own.id });
-      const proxy = await invoke("submit", "parent", { eventId: "mixed", targetUid: "a", date, text: "Synthetic proxy" });
-      await legacyCancel(a, "mixed", proxy.comment);
+      const proxy = await invoke("submit", "parent", { eventId: "mixed", targetUid: "a", date, text: "Synthetic proxy", reportType: "late" });
+      const seenByLegacy = (await sdk.getDoc(eventDoc(a, "mixed"))).data().absenceComments[0];
+      assert.deepEqual(seenByLegacy, proxy.comment);
+      await legacyCancel(a, "mixed", seenByLegacy);
       assert.deepEqual((await events.doc("mixed").get()).data().absenceComments, []);
       await invoke("submit", "parent", { eventId: "mixed", targetUid: "b", date, text: "Synthetic sibling proxy" });
       await legacyAdd(a, "mixed", comment());

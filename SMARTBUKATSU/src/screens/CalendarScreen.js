@@ -250,6 +250,9 @@ const normalizeAbsenceCommentDate = (dateValue) => {
   return `${year}-${month}-${day}`;
 };
 
+const ABSENCE_REPORT_LABELS = { absence: "欠席", late: "遅刻" };
+const absenceReportLabel = (comment) => ABSENCE_REPORT_LABELS[comment.reportType === "late" ? "late" : "absence"];
+
 const absenceDeadlineFormatter = new Intl.DateTimeFormat("ja-JP", {
   timeZone: "Asia/Tokyo",
   month: "long",
@@ -563,7 +566,8 @@ const CalendarScreen = ({
   );
   const [selectedAbsenceEvent, setSelectedAbsenceEvent] = useState(null);
   const [absenceModalMode, setAbsenceModalMode] = useState(null);
-  const [elapsedAbsenceDeadline, setElapsedAbsenceDeadline] = useState(null);
+  const [absenceDeadlineClock, setAbsenceDeadlineClock] = useState(0);
+  const [absenceReportType, setAbsenceReportType] = useState(null);
   const [absenceCommentText, setAbsenceCommentText] = useState("");
   const [absenceTargetKey, setAbsenceTargetKey] = useState("");
   const absenceRequestPending = useRef(false);
@@ -573,6 +577,7 @@ const CalendarScreen = ({
   useEffect(() => {
     setSelectedAbsenceEvent(null);
     setAbsenceModalMode(null);
+    setAbsenceReportType(null);
     setAbsenceCommentText("");
     setAbsenceTargetKey("");
     if (absenceRequestPending.current) setIsLoading(false);
@@ -936,26 +941,37 @@ const CalendarScreen = ({
   const getAbsenceComments = (event) =>
     Array.isArray(event?.absenceComments) ? event.absenceComments : [];
 
-  const activeAbsenceDeadline = activeAbsenceEvent
-    ? absenceDeadline(activeAbsenceEvent, selectedDate, absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart)
-    : NaN;
-  const absenceDeadlineLabel = Number.isFinite(activeAbsenceDeadline)
-    ? absenceDeadlineFormatter.format(activeAbsenceDeadline)
-    : "";
-  const isActiveAbsenceDeadlineReached = elapsedAbsenceDeadline === activeAbsenceDeadline ||
-    Date.now() >= activeAbsenceDeadline;
+  const absenceNow = Math.max(Date.now(), absenceDeadlineClock);
+  const absenceOptions = activeAbsenceEvent
+    ? Object.entries(ABSENCE_REPORT_LABELS).map(([type, label]) => {
+        const deadline = absenceDeadline(
+          activeAbsenceEvent, selectedDate, absenceDeadlineDaysBefore, absenceDeadlineHoursBeforeStart, type,
+        );
+        return {
+          type,
+          label,
+          deadline,
+          deadlineLabel: Number.isFinite(deadline) ? absenceDeadlineFormatter.format(deadline) : "",
+          closed: !Number.isFinite(deadline) || absenceNow >= deadline,
+        };
+      })
+    : [];
+  const selectedAbsenceOption = absenceOptions.find(({ type }) => type === absenceReportType);
+  const nextAbsenceDeadline = Math.min(...absenceOptions.filter(({ closed }) => !closed).map(({ deadline }) => deadline));
+  const allAbsenceOptionsClosed = !Number.isFinite(nextAbsenceDeadline);
 
   useEffect(() => {
-    if (absenceModalMode !== "report" || !Number.isFinite(activeAbsenceDeadline)) return;
+    if (absenceModalMode !== "report" || !Number.isFinite(nextAbsenceDeadline)) return;
     let timer;
     function checkDeadline() {
-      const remaining = activeAbsenceDeadline - Date.now();
-      if (remaining <= 0) setElapsedAbsenceDeadline(activeAbsenceDeadline);
+      const now = Date.now();
+      const remaining = nextAbsenceDeadline - now;
+      if (remaining <= 0) setAbsenceDeadlineClock(now);
       else timer = setTimeout(checkDeadline, Math.min(remaining, 2147483647));
     }
     checkDeadline();
     return () => clearTimeout(timer);
-  }, [absenceModalMode, activeAbsenceDeadline]);
+  }, [absenceModalMode, nextAbsenceDeadline]);
 
   const canCancelAbsenceComment = (comment) => !!user?.uid && (userRole === "guardian"
     ? linkedChildren.some((child) => comment?.childId ? child.childId === comment.childId : child.uid === comment?.uid)
@@ -1794,6 +1810,7 @@ const CalendarScreen = ({
   const openAbsenceReportModal = (event) => {
     setSelectedAbsenceEvent(event);
     setAbsenceModalMode("report");
+    setAbsenceReportType(null);
     setAbsenceCommentText("");
     setAbsenceTargetKey(userRole === "guardian" && linkedChildren.length === 1 ? linkedChildren[0].selectionKey : "");
   };
@@ -1801,28 +1818,32 @@ const CalendarScreen = ({
   const closeAbsenceModal = () => {
     setSelectedAbsenceEvent(null);
     setAbsenceModalMode(null);
+    setAbsenceReportType(null);
     setAbsenceCommentText("");
   };
 
   const handleSendAbsenceComment = async () => {
     if (!canSubmitAbsence || absenceRequestPending.current) return;
     const text = absenceCommentText.trim();
-    if (!activeAbsenceEvent || !text) return;
+    if (!activeAbsenceEvent || !text || !selectedAbsenceOption) return;
     const target = userRole === "guardian" ? linkedChildren.find((child) => child.selectionKey === absenceTargetKey) : null;
     if (!user?.uid || (userRole === "guardian" && !target)) {
-      Alert.alert("対象の選択", "不参加連絡をする子供を選んでください。");
+      Alert.alert("対象の選択", "連絡する子供を選んでください。");
       return;
     }
-    if (Date.now() >= activeAbsenceDeadline) {
-      setElapsedAbsenceDeadline(activeAbsenceDeadline);
+    const now = Date.now();
+    if (selectedAbsenceOption.closed || now >= selectedAbsenceOption.deadline) {
+      setAbsenceDeadlineClock(now);
       Alert.alert(
         "受付期限終了",
-        `不参加連絡の受付は${absenceDeadlineLabel}（日本時間）に終了しました。`,
+        selectedAbsenceOption.deadlineLabel
+          ? `${selectedAbsenceOption.label}連絡の受付は${selectedAbsenceOption.deadlineLabel}（日本時間）に終了しました。`
+          : "この予定の受付締切を確認できません。",
       );
       return;
     }
     if (isOffline) {
-      Alert.alert("通信エラー", "不参加連絡はオンライン時に送信してください。");
+      Alert.alert("通信エラー", "遅刻・欠席連絡はオンライン時に送信してください。");
       return;
     }
 
@@ -1831,15 +1852,17 @@ const CalendarScreen = ({
     absenceRequestPending.current = true;
     setIsLoading(true);
     try {
-      const result = await submitClubEventAbsence(activeTeamId, eventId, target?.uid || user.uid, selectedDate, text, target?.childId || null);
+      const result = await submitClubEventAbsence(
+        activeTeamId, eventId, target?.uid || user.uid, selectedDate, text, target?.childId || null, selectedAbsenceOption.type,
+      );
       if (absenceContext.current !== context) return;
       setSelectedAbsenceEvent((prev) =>
         prev?.id === eventId && result.comment ? { ...prev, absenceComments: [...getAbsenceComments(prev).filter((comment) => comment.id !== result.comment.id), result.comment] } : prev,
       );
       setAbsenceCommentText("");
-      if (!result.added) Alert.alert("登録済み", "この日・この予定の不参加連絡は登録済みです。変更する場合は取り消してから登録してください。");
+      if (!result.added) Alert.alert("登録済み", "この日・この予定の遅刻・欠席連絡は登録済みです。変更する場合は取り消してから登録してください。");
     } catch (error) {
-      if (absenceContext.current === context) Alert.alert("エラー", error.message || "不参加連絡の送信に失敗しました。");
+      if (absenceContext.current === context) Alert.alert("エラー", error.message || "遅刻・欠席連絡の送信に失敗しました。");
     } finally {
       if (absenceContext.current === context) {
         absenceRequestPending.current = false;
@@ -1860,14 +1883,14 @@ const CalendarScreen = ({
     if (isOffline) {
       Alert.alert(
         "通信エラー",
-        "不参加連絡はオンライン時に取り消してください。",
+        "遅刻・欠席連絡はオンライン時に取り消してください。",
       );
       return;
     }
 
     Alert.alert(
-      "不参加連絡の取り消し",
-      "この不参加連絡を取り消しますか？",
+      "遅刻・欠席連絡の取り消し",
+      `この${absenceReportLabel(comment)}連絡を取り消しますか？`,
       [
         { text: "キャンセル", style: "cancel" },
         {
@@ -1895,7 +1918,7 @@ const CalendarScreen = ({
                   : prev,
               );
             } catch (error) {
-              if (absenceContext.current === context) Alert.alert("エラー", error.message || "不参加連絡の取り消しに失敗しました。");
+              if (absenceContext.current === context) Alert.alert("エラー", error.message || "遅刻・欠席連絡の取り消しに失敗しました。");
             } finally {
               if (absenceContext.current === context) {
                 absenceRequestPending.current = false;
@@ -2239,12 +2262,12 @@ const CalendarScreen = ({
                         accessibilityRole={absenceDetailsVisible ? "button" : "text"}
                         accessibilityLabel={
                           absenceDetailsVisible
-                            ? `不参加 ${absenceCount}件の一覧を確認`
-                            : `不参加 ${absenceCount}件`
+                            ? `遅刻・欠席 ${absenceCount}件の一覧を確認`
+                            : `遅刻・欠席 ${absenceCount}件`
                         }
                       >
                         <Text style={styles.absenceCountBtnText}>
-                          不参加 {absenceCount}件
+                          遅刻・欠席 {absenceCount}件
                         </Text>
                       </TouchableOpacity>
                       {canSubmitAbsence && !isPending && (
@@ -2252,7 +2275,7 @@ const CalendarScreen = ({
                           onPress={() => openAbsenceReportModal(item)}
                           style={styles.absenceBtn}
                         >
-                          <Text style={styles.absenceBtnText}>不参加連絡</Text>
+                          <Text style={styles.absenceBtnText}>遅刻・欠席連絡</Text>
                         </TouchableOpacity>
                       )}
                     </View>
@@ -2646,7 +2669,7 @@ const CalendarScreen = ({
         </View>
       </Modal>
 
-      {/* 不参加者一覧・不参加連絡モーダル */}
+      {/* 遅刻・欠席者一覧と連絡フォーム */}
       <Modal visible={activeAbsenceEvent !== null} transparent animationType="slide"
         onRequestClose={() => { if (!absenceRequestPending.current) closeAbsenceModal(); }}>
         <View style={styles.modalOverlay}>
@@ -2656,17 +2679,12 @@ const CalendarScreen = ({
           >
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
-                {absenceModalMode === "list" ? "不参加者一覧" : "不参加連絡"}
+                {absenceModalMode === "list" ? "遅刻・欠席者一覧" : "遅刻・欠席連絡"}
               </Text>
               {activeAbsenceEvent && (
                 <Text style={styles.modalSubTitle}>
                   {activeAbsenceEvent.title || activeAbsenceEvent.name}・
                   {selectedDate.replace(/-/g, "/")}
-                </Text>
-              )}
-              {absenceModalMode === "report" && !!absenceDeadlineLabel && (
-                <Text style={styles.modalSubTitle}>
-                  受付締切 {absenceDeadlineLabel}（日本時間）
                 </Text>
               )}
             </View>
@@ -2676,13 +2694,14 @@ const CalendarScreen = ({
             >
               {absenceModalMode === "list" ? (
                 <>
-                  <Text style={styles.label}>不参加者一覧</Text>
-                  {activeAbsenceComments.length === 0 ? (
-                    <Text style={styles.emptyText}>不参加者はいません</Text>
+                  {!absenceDetailsVisible ? (
+                    <Text style={styles.label}>遅刻・欠席 {activeAbsenceComments.length}件</Text>
+                  ) : activeAbsenceComments.length === 0 ? (
+                    <Text style={styles.emptyText}>遅刻・欠席の連絡はありません</Text>
                   ) : (
                     activeAbsenceComments.map((comment) => (
                       <View key={comment.id} style={styles.commentBox}>
-                        <Text style={styles.commentUser}>{comment.user}</Text>
+                        <Text style={styles.commentUser}>{comment.user}（{absenceReportLabel(comment)}）</Text>
                         {comment.submittedBy?.uid && comment.submittedBy.uid !== comment.uid && (
                           <Text style={styles.commentText}>保護者 {comment.submittedBy.user} が代理登録</Text>
                         )}
@@ -2693,9 +2712,9 @@ const CalendarScreen = ({
                 </>
               ) : (
                 <>
-                  <Text style={styles.label}>{userRole === "guardian" ? "子供の不参加連絡" : "自分の不参加連絡"}</Text>
+                  <Text style={styles.label}>{userRole === "guardian" ? "子供の遅刻・欠席連絡" : "自分の遅刻・欠席連絡"}</Text>
                   {activeOwnAbsenceComments.length === 0 ? (
-                    <Text style={styles.emptyText}>{userRole === "guardian" ? "子供の不参加連絡はありません" : "自分の不参加連絡はありません"}</Text>
+                    <Text style={styles.emptyText}>登録済みの連絡はありません</Text>
                   ) : (
                     activeOwnAbsenceComments.map((comment) => (
                       <View key={comment.id} style={styles.commentBox}>
@@ -2703,7 +2722,7 @@ const CalendarScreen = ({
                           <Text
                             style={[styles.commentUser, styles.commentHeaderUser]}
                           >
-                            {comment.user}
+                            {comment.user}（{absenceReportLabel(comment)}）
                           </Text>
                           <TouchableOpacity
                             style={[
@@ -2724,35 +2743,58 @@ const CalendarScreen = ({
                     ))
                   )}
 
-                  {isActiveAbsenceDeadlineReached ? (
+                  <Text style={styles.label}>連絡区分</Text>
+                  {absenceOptions.map(({ type, label, deadlineLabel, closed }) => {
+                    const selected = absenceReportType === type;
+                    const cutoffText = closed
+                      ? (deadlineLabel ? `受付終了 ${deadlineLabel}（日本時間）` : "受付締切を確認できません")
+                      : `受付締切 ${deadlineLabel}（日本時間）`;
+                    return (
+                      <TouchableOpacity
+                        key={type}
+                        style={[styles.absenceTargetButton, selected && styles.absenceTargetSelected]}
+                        accessibilityRole="radio"
+                        accessibilityLabel={label}
+                        accessibilityHint={cutoffText}
+                        accessibilityState={{ checked: selected, disabled: isLoading || closed }}
+                        onPress={() => setAbsenceReportType(type)}
+                        disabled={isLoading || closed}
+                      >
+                        <Text>{selected ? "●" : "○"} {label}</Text>
+                        <Text style={styles.modalSubTitle}>{cutoffText}</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                  {allAbsenceOptionsClosed ? (
                     <View style={styles.absenceDeadlineNotice}>
                       <Text style={styles.absenceDeadlineNoticeText}>
-                        不参加連絡の受付は終了しました。登録済みの連絡は確認・取り消しできます。
+                        登録済みの連絡は確認・取り消しできます。
                       </Text>
                     </View>
                   ) : (
                     <>
                       {userRole === "guardian" && (
                         <>
-                          <Text style={styles.label}>不参加の子供</Text>
+                          <Text style={styles.label}>連絡対象の子供</Text>
                           {linkedChildren.length === 0 && <Text style={styles.emptyText}>子供が設定されていません。監督・スタッフに確認してください。</Text>}
                           {linkedChildren.map((child) => (
                             <TouchableOpacity key={child.selectionKey}
                               style={[styles.absenceTargetButton, absenceTargetKey === child.selectionKey && styles.absenceTargetSelected]}
                               accessibilityRole="radio" accessibilityState={{ checked: absenceTargetKey === child.selectionKey }}
-                              accessibilityLabel={`${child.name}${child.childId ? "（未登録）" : ""}の不参加連絡`}
+                              accessibilityLabel={`${child.name}${child.childId ? "（未登録）" : ""}の遅刻・欠席連絡`}
                               onPress={() => setAbsenceTargetKey(child.selectionKey)} disabled={isLoading}>
                               <Text>{absenceTargetKey === child.selectionKey ? "●" : "○"} {child.name}{memberGrades(child).length ? `・${memberGrades(child).join(" / ")}` : ""}（{{ member: "一般部員", captain: "キャプテン", staff: "スタッフ", manual: "未登録" }[child.role]}）</Text>
                             </TouchableOpacity>
                           ))}
                         </>
                       )}
-                      <Text style={styles.label}>不参加コメント</Text>
+                      <Text style={styles.label}>コメント欄</Text>
                       <TextInput
                         style={[styles.input, styles.textArea]}
                         value={absenceCommentText}
                         onChangeText={setAbsenceCommentText}
-                        placeholder="例: 体調不良のため欠席します"
+                        accessibilityLabel="コメント欄"
+                        placeholder={absenceReportType === "late" ? "例: 10分ほど遅れます" : "例: 体調不良のため欠席します"}
                         multiline
                         maxLength={2000}
                       />
@@ -2769,11 +2811,11 @@ const CalendarScreen = ({
                   <Text style={styles.cancelBtnText}>閉じる</Text>
                 </TouchableOpacity>
                 {absenceModalMode === "report" &&
-                  !isActiveAbsenceDeadlineReached && (
+                  !allAbsenceOptionsClosed && (
                     <TouchableOpacity
                       style={styles.submitBtn}
                       onPress={handleSendAbsenceComment}
-                      disabled={isLoading || !canSubmitAbsence || !absenceCommentText.trim() || (userRole === "guardian" && !linkedChildren.some((child) => child.selectionKey === absenceTargetKey))}
+                      disabled={isLoading || !canSubmitAbsence || !selectedAbsenceOption || selectedAbsenceOption.closed || !absenceCommentText.trim() || (userRole === "guardian" && !linkedChildren.some((child) => child.selectionKey === absenceTargetKey))}
                     >
                       <Text style={styles.submitBtnText}>送信</Text>
                     </TouchableOpacity>
