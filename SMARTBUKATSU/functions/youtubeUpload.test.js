@@ -15,10 +15,13 @@ function setup() {
     if (url.endsWith("/token") && options.body.get("grant_type") === "refresh_token" && googleState.expired) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
+    if (url.endsWith("/token") && googleState.tokenResponse) return googleState.tokenResponse;
     if (url.endsWith("/token")) return Response.json({ access_token: "access-test", refresh_token: "refresh-test",
       scope: scopes, expires_in: 3600 });
     if (url.includes("/channels?")) {
       assert.equal(new URL(url).searchParams.get("part"), "snippet,status");
+      if (googleState.lookupFailed) throw new Error("offline");
+      if (googleState.channelResponse) return googleState.channelResponse;
       return Response.json({ items: [{ id: googleState.channel, snippet: { title: "Team" }, status: {
         longUploadsStatus: googleState.longUploadsStatus,
       } }] });
@@ -31,9 +34,9 @@ function setup() {
   class Failure extends Error { constructor(code, message, details) { super(message); this.code = code; this.details = details; } }
   const handler = createYoutubeUpload({ access: async () => ({ allowed: eligible }), HttpsError: Failure, settings: () => settings, http });
   const call = (action, fields = {}, uid = "one", teamId = "team") => handler({ auth: { uid }, data: { expectedUid: uid, teamId, action, ...fields } });
-  async function connect() {
+  async function connect(fields = {}) {
     const start = await call("authorize", { scheme: "smartbukatsu-dev" });
-    const result = await call("connect", { ...start, code: "mock-code" });
+    const result = await call("connect", { ...start, code: "mock-code", ...fields });
     return { start, ...result };
   }
   return { call, connect, requests, googleState, disable() { eligible = false; } };
@@ -58,12 +61,79 @@ test("code exchange binds PKCE, uid, team and state; device gets no readable ref
   const verifier = f.requests[0].options.body.get("code_verifier");
   assert.equal(params.get("code_challenge"), crypto.createHash("sha256").update(verifier).digest("base64url"));
   assert.equal(params.get("code_challenge_method"), "S256");
+  assert.equal(params.get("prompt"), "consent select_account");
   assert.ok(!connection.includes("refresh-test"));
   for (const args of [["two", "team"], ["one", "foreign"]]) {
     await assert.rejects(f.call("connect", { ...start, code: "x" }, ...args), { code: "failed-precondition" });
   }
   await assert.rejects(f.call("connect", { ...start, state: "wrong", code: "x" }), { code: "failed-precondition" });
   assert.equal(f.requests.length, 2);
+});
+
+const youtubeError = (status, ...reasons) => Response.json({
+  error: { errors: reasons.map(reason => ({ reason })) },
+}, { status });
+
+test("only the connect channel lookup distinguishes signup-required 401 from a missing channel", async () => {
+  const f = setup();
+  const { connection } = await f.connect();
+  f.googleState.channelResponse = youtubeError(401, "unauthorized", "youtubeSignupRequired");
+  await assert.rejects(f.connect(), {
+    code: "failed-precondition", details: { reason: "youtube-signup-required" },
+  });
+  f.googleState.channelResponse = youtubeError(401, "youtubeSignupRequired");
+  await assert.rejects(f.call("channel", { connection }), {
+    code: "failed-precondition", details: { reconnect: true },
+  });
+  f.googleState.channelResponse = Response.json({ items: [] });
+  await assert.rejects(f.connect(), {
+    code: "failed-precondition", details: { reason: "youtube-channel-not-found" },
+    message: "このアカウントでは投稿先チャンネルを確認できませんでした。",
+  });
+});
+
+test("multiple channels and malformed channel responses do not imply that a channel needs to be created", async () => {
+  const f = setup();
+  f.googleState.channelResponse = Response.json({ items: [{ id: "one" }, { id: "two" }] });
+  await assert.rejects(f.connect(), {
+    code: "failed-precondition", details: undefined, message: "投稿するYouTubeチャンネルを1件選択してください。",
+  });
+  for (const response of [
+    new Response("not JSON"), Response.json(null), Response.json({}),
+    Response.json({ items: {} }), Response.json({ items: [{ id: "channel" }] }),
+  ]) {
+    f.googleState.channelResponse = response;
+    await assert.rejects(f.connect(), { code: "unavailable", details: undefined });
+  }
+});
+
+test("ordinary authorization, permission, token, and network failures keep their error paths", async () => {
+  const f = setup();
+  f.googleState.channelResponse = youtubeError(401, "authorizationRequired");
+  await assert.rejects(f.connect(), { code: "failed-precondition", details: { reconnect: true } });
+  f.googleState.channelResponse = youtubeError(403, "insufficientPermissions");
+  await assert.rejects(f.connect(), { code: "failed-precondition", details: undefined });
+  f.googleState.channelResponse = youtubeError(403, "unsupportedSupervisedAccount");
+  await assert.rejects(f.connect(), { code: "failed-precondition", details: undefined });
+  f.googleState.lookupFailed = true;
+  await assert.rejects(f.connect(), { code: "unavailable", details: undefined });
+  f.googleState.tokenResponse = Response.json({ error: "invalid_grant" }, { status: 400 });
+  await assert.rejects(f.connect(), { code: "failed-precondition", details: { reconnect: true } });
+  f.googleState.tokenResponse = Response.json({ refresh_token: "refresh-test", scope: "https://www.googleapis.com/auth/youtube.readonly" });
+  await assert.rejects(f.connect(), { code: "failed-precondition", details: undefined, message: /両方の権限/ });
+});
+
+test("resuming a post directs relinking to the original channel even when the chosen account has no channel", async () => {
+  const f = setup();
+  const required = { requiredChannelId: "channel" };
+  const message = "再開する動画を投稿した元のチャンネルを選んでください。";
+  assert.equal((await f.connect(required)).channelId, "channel");
+  f.googleState.channel = "another-channel";
+  await assert.rejects(f.connect(required), { code: "failed-precondition", message });
+  f.googleState.channelResponse = Response.json({ items: [] });
+  await assert.rejects(f.connect(required), { code: "failed-precondition", message });
+  f.googleState.channelResponse = youtubeError(401, "youtubeSignupRequired");
+  await assert.rejects(f.connect(required), { code: "failed-precondition", message });
 });
 
 test("start only sends metadata; resume refreshes credentials, and status reports actual privacy", async () => {

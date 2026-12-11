@@ -2659,6 +2659,8 @@ const ProjectListScreen = ({
                   <YoutubeUploadPanel key={uploadIdentity} owner={uploadOwner}
                     draft={{ title, type, participants, tagGroupId: selectedTagGroupId }}
                     job={uploadJob} interrupted={uploadPhase === "interrupted"} allowed={youtubeAllowed} locked={isSaving}
+                    hasVideoUrl={!!videoUrl.trim()}
+                    isCurrentForm={() => currentUploadForm.current === uploadForm}
                     onOperationStart={startUploadOperation} onJobLoaded={acceptUploadRegistration}
                     onJobLoadError={() => updateUploadRegistration("error")}
                     onSelectionChange={handleUploadSelection}

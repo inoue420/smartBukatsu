@@ -128,6 +128,7 @@ export async function connectYoutube(owner, check, requiredChannelId) {
   }
   const grant = await call(owner, "connect", { flow: begin.flow, state: begin.state, code: callback.searchParams.get("code"),
     requiredChannelId: requiredChannelId || null });
+  check();
   // Channel display metadata is fetched from Google on the next visit.
   await storeUpload(owner, "connection", { teamId: owner.teamId, connection: grant.connection });
   return grant;
