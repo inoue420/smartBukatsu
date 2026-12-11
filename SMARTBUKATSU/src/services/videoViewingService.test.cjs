@@ -369,6 +369,7 @@ for (const metroDevelopment of [false, true]) test(`upload review and verificati
   };
   const panel = load("src/components/YoutubeUploadPanel.js", { react: h.react,
     "expo-constants": constants,
+    "expo-web-browser": {},
     "@react-native-community/netinfo": { refresh: async () => ({ type: "cellular", isConnected: true }) },
     "react-native": { ...native("android"), Linking: { openURL: async url => opened.push(url) },
       AppState: { addEventListener: () => ({ remove: idle }) } },
@@ -440,6 +441,7 @@ test("a long upload preserves its draft across verification and warns only for u
   const source = { uri: "file:///match.mp4", name: "試合", duration: 121 * 60000, size: 1_000_000_001 };
   const panel = load("src/components/YoutubeUploadPanel.js", { react: h.react,
     "expo-constants": {},
+    "expo-web-browser": {},
     "@react-native-community/netinfo": { refresh: async () => network },
     "react-native": { ...native("ios", alerts), Linking: { openURL: async url => opened.push(url) },
       AppState: { addEventListener: (_event, listener) => { changeState = listener; return { remove: idle }; } } },
@@ -514,6 +516,7 @@ test("the upload panel pauses on background and publishes the still-resumable re
   let changeState, transferSignal;
   const panel = load("src/components/YoutubeUploadPanel.js", { react: h.react, "expo-image-picker": {},
     "expo-constants": {},
+    "expo-web-browser": {},
     "@react-native-community/netinfo": { refresh: async () => ({ type: "unknown", isConnected: false, isInternetReachable: true }) },
     "expo-av": { Video: "Video" },
     "react-native": { ...native("android", alerts), AppState: { addEventListener: (_event, listener) => {
@@ -554,6 +557,226 @@ test("the upload panel pauses on background and publishes the still-resumable re
   assert.equal(resume().disabled, false);
   assert.match(textOf(h.tree), /送信を一時停止しました。/);
   h.unmount();
+});
+
+const createChannelEntry = "初めての方：YouTubeチャンネルを作成";
+const connectChannelEntry = "自分のYouTubeチャンネルを連携";
+const connectedChannel = { channelId: "channel", title: "部の公式チャンネル", connection: "wrapped" };
+const connectFailure = (reason, message) => Object.assign(new Error(message), { details: { reason } });
+
+function channelCreationPanel(os, { connection = async () => null, ...options } = {}) {
+  const h = hooks(), opened = [], attempts = [];
+  let changeState;
+  const props = { owner: { uid: "self", teamId: "team" }, draft: {}, allowed: true, ...options.props };
+  const panel = load("src/components/YoutubeUploadPanel.js", {
+    react: h.react, "expo-image-picker": {}, "expo-constants": {}, "expo-av": {},
+    "@react-native-community/netinfo": {},
+    "expo-web-browser": { async openBrowserAsync(url, params) {
+      assert.equal(params.createTask, false);
+      opened.push(url);
+      return options.open?.() ?? { type: os === "android" ? "opened" : "cancel" };
+    } },
+    "react-native": { ...native(os), AppState: { addEventListener(_event, listener) {
+      changeState = listener;
+      return { remove: idle };
+    } } },
+    "../services/youtubeUploadService": {
+      getUploadedVideoUrl: uploadedUrl, loadUpload: connection,
+      async connectYoutube(owner, check, requiredChannelId) {
+        attempts.push({ owner, requiredChannelId });
+        return options.connect?.(check);
+      },
+    },
+  }).default;
+  h.mount(() => panel(props));
+  const action = title => walk(h.tree, node => node.props?.title === title)[0]?.props;
+  async function press(title) {
+    const target = action(title);
+    assert.ok(target && !target.disabled, title);
+    await target.onPress();
+    h.render();
+  }
+  function returnFromBrowser() {
+    changeState("background");
+    changeState("active");
+    h.render();
+  }
+  return { h, props, opened, attempts, action, press, returnFromBrowser };
+}
+
+for (const os of ["android", "ios"]) {
+  test(os + ": closes the browser without linking and only connects when the user presses an OAuth action", async () => {
+    const loading = deferred();
+    let browserError = false;
+    let connected = null;
+    const e = channelCreationPanel(os, {
+      connection: () => loading.promise,
+      open() { if (browserError) throw new Error("browser unavailable"); },
+      connect: () => connected,
+    });
+    assert.equal(e.action(createChannelEntry), undefined);
+    loading.resolve(null);
+    await tick(); e.h.render();
+    assert.equal(e.action(createChannelEntry), undefined);
+    await e.press("YouTubeへアップロード");
+    await e.press(createChannelEntry);
+    assert.match(textOf(e.h.tree), /チャンネル名とハンドル/);
+    browserError = true;
+    await e.press("YouTubeでチャンネルを作成");
+    assert.match(textOf(e.h.tree), /ページを開けませんでした。もう一度お試しください/);
+    browserError = false;
+    await e.press("YouTubeでチャンネルを作成");
+    e.returnFromBrowser();
+    assert.match(e.opened[1], /^https:\/\/m\.youtube\.com\/create_channel\?chromeless=1&next=\/channel_creation_done$/);
+    assert.equal(e.attempts.length, 0);
+    assert.equal(e.action("端末の動画を選ぶ"), undefined);
+    await e.press("YouTube公式ヘルプ");
+    assert.equal(e.opened[2], "https://support.google.com/youtube/answer/1646861?hl=ja");
+    e.returnFromBrowser();
+    await e.press("作成したチャンネルを連携");
+    assert.equal(e.attempts.length, 1);
+    assert.equal(e.action("端末の動画を選ぶ"), undefined);
+    assert.equal(e.action("作成したチャンネルを連携").disabled, false);
+    connected = connectedChannel;
+    await e.press("別のアカウントで連携");
+    assert.equal(e.attempts.length, 2);
+    assert.match(textOf(e.h.tree), /投稿先　部の公式チャンネル/);
+    assert.equal(e.action("端末の動画を選ぶ").disabled, false);
+    assert.equal(e.action(createChannelEntry), undefined);
+  });
+
+  test(os + ": a different linked channel can be replaced without discarding the upload record", async () => {
+    const job = { projectId: "stable-id", channelId: connectedChannel.channelId, session: "session", title: "中断した試合" };
+    const operations = [];
+    let result = null;
+    const e = channelCreationPanel(os, {
+      props: { interrupted: true, job, onOperationStart: operation => operations.push(operation) },
+      connection: async () => ({ channelId: "another-channel", title: "別のチャンネル", connection: "old" }),
+      connect: () => result,
+    });
+    await tick(); e.h.render();
+    assert.equal(e.action("同じ投稿を再開"), undefined);
+    assert.equal(e.action(createChannelEntry), undefined);
+    assert.match(textOf(e.h.tree), /中断した試合/);
+    await e.press("元のチャンネルに再連携");
+    assert.equal(e.action("同じ投稿を再開"), undefined);
+    assert.match(textOf(e.h.tree), /中断した試合/);
+    result = connectedChannel;
+    await e.press("元のチャンネルに再連携");
+    assert.deepEqual(e.attempts.map(attempt => attempt.requiredChannelId), [job.channelId, job.channelId]);
+    assert.match(textOf(e.h.tree), /投稿先　部の公式チャンネル/);
+    assert.match(textOf(e.h.tree), /中断した試合/);
+    assert.equal(e.action("元のチャンネルに再連携"), undefined);
+    assert.equal(e.action("同じ投稿を再開").disabled, false);
+    assert.deepEqual(operations, []);
+    e.h.unmount();
+  });
+}
+
+test("ios: a locked system browser offers a retry for both channel creation and help", async () => {
+  let type = "locked";
+  const e = channelCreationPanel("ios", { open: () => ({ type }) });
+  await tick(); e.h.render();
+  await e.press("YouTubeへアップロード");
+  await e.press(createChannelEntry);
+  for (const title of ["YouTubeでチャンネルを作成", "YouTube公式ヘルプ"]) {
+    type = "locked";
+    await e.press(title);
+    assert.match(textOf(e.h.tree), /YouTubeのページを開けませんでした。もう一度お試しください/);
+    type = "cancel";
+    await e.press(title);
+    assert.doesNotMatch(textOf(e.h.tree), /YouTubeのページを開けませんでした/);
+  }
+  assert.equal(e.opened.length, 4);
+  assert.equal(e.attempts.length, 0);
+  assert.equal(e.action("作成したチャンネルを連携").disabled, false);
+  e.h.unmount();
+});
+
+test("the upload panel offers channel creation only on a successful empty local connection read for a new upload", async () => {
+  for (const settings of [
+    { props: { hasVideoUrl: true } },
+    { props: { allowed: false } },
+    { props: { job: { projectId: "stable-id" } } },
+    { props: { interrupted: true } },
+    { connection: async () => ({ ...connectedChannel }) },
+    { connection: async () => ({ connection: "wrapped", requiresReconnect: true }) },
+    { connection: async () => { throw new Error("unreadable"); } },
+  ]) {
+    const e = channelCreationPanel("android", settings);
+    await tick(); e.h.render();
+    if (e.action("YouTubeへアップロード")) await e.press("YouTubeへアップロード");
+    assert.equal(e.action(createChannelEntry), undefined);
+    assert.equal(e.action("チャンネルを作成"), undefined);
+    e.h.unmount();
+  }
+});
+
+test("only signup and channel-not-found errors offer creation and account reselection from the existing connect button", async () => {
+  for (const [reason, message] of [
+    ["youtube-signup-required", "このGoogleアカウントにはYouTubeチャンネルがありません。"],
+    ["youtube-channel-not-found", "このアカウントでは投稿先チャンネルを確認できませんでした。"],
+  ]) {
+    let failure = connectFailure(reason, message);
+    const e = channelCreationPanel("android", { connect: () => { throw failure; } });
+    await tick(); e.h.render();
+    await e.press("YouTubeへアップロード");
+    await e.press(connectChannelEntry);
+    assert.ok(textOf(e.h.tree).includes(message));
+    assert.ok(e.action("チャンネルを作成"));
+    assert.ok(e.action("別のアカウントで連携"));
+    failure = new Error("投稿するYouTubeチャンネルを1件選択してください。");
+    await e.press("別のアカウントで連携");
+    assert.ok(textOf(e.h.tree).includes(failure.message));
+    assert.ok(e.action(createChannelEntry));
+    assert.equal(e.action("別のアカウントで連携"), undefined);
+    e.h.unmount();
+  }
+});
+
+test("a resumed upload passes its channel ID and offers only relinking to the original channel", async () => {
+  const message = "再開する動画を投稿した元のチャンネルを選んでください。";
+  const e = channelCreationPanel("ios", {
+    props: { interrupted: true, job: { projectId: "stable-id", channelId: "original", session: "session" } },
+    connect: () => { throw connectFailure("youtube-signup-required", message); },
+  });
+  await tick(); e.h.render();
+  await e.press("元のチャンネルに再連携");
+  assert.equal(e.attempts[0].requiredChannelId, "original");
+  assert.ok(textOf(e.h.tree).includes(message));
+  assert.equal(e.action(createChannelEntry), undefined);
+  assert.equal(e.action("チャンネルを作成"), undefined);
+  assert.equal(e.action("別のアカウントで連携"), undefined);
+});
+
+test("an old user's or team's OAuth result does not show errors or a destination in the new upload panel", async () => {
+  for (const owner of [{ uid: "other", teamId: "team" }, { uid: "self", teamId: "other" }]) {
+    for (const result of ["error", "success"]) {
+      const pending = deferred();
+      let current = true;
+      const old = channelCreationPanel("ios", {
+        connect: () => pending.promise, props: { isCurrentForm: () => current },
+      });
+      await tick(); old.h.render();
+      await old.press("YouTubeへアップロード");
+      const attempt = old.action(connectChannelEntry).onPress();
+      current = false;
+      const next = channelCreationPanel("ios", { props: { owner } });
+      await tick(); next.h.render();
+      await next.press("YouTubeへアップロード");
+      if (result === "error") pending.reject(connectFailure("youtube-signup-required", "古い結果"));
+      else pending.resolve(connectedChannel);
+      await attempt;
+      for (const e of [old, next]) {
+        e.h.render();
+        assert.equal(e.action("チャンネルを作成"), undefined);
+        assert.equal(e.action("端末の動画を選ぶ"), undefined);
+        assert.doesNotMatch(textOf(e.h.tree), /古い結果|部の公式チャンネル/);
+      }
+      old.h.unmount();
+      next.h.unmount();
+    }
+  }
 });
 
 for (const os of ["android", "ios"]) {
@@ -651,6 +874,8 @@ for (const os of ["android", "ios"]) {
     input("例: 秋季大会 決勝戦").onChangeText("練習試合"); e.render();
     await assertBlocked("投稿記録を確認中…");
     reads[0].resolve(null); await tick(); e.render();
+    assert.equal(panel().hasVideoUrl, false);
+    assert.equal(panel().isCurrentForm(), true);
     await assertBlocked();
     formUrl().onChangeText("リンクではない文字列"); e.render();
     await assertBlocked();
@@ -663,6 +888,7 @@ for (const os of ["android", "ios"]) {
       assert.equal(submit().disabled, false);
     }
     formUrl().onChangeText("https://example.test/practice.mp4"); e.render();
+    assert.equal(panel().hasVideoUrl, true);
     const previouslyEnabled = submit();
     assert.equal(previouslyEnabled.disabled, false);
     const originalPanel = panel();

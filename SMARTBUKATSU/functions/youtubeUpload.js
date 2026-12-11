@@ -5,6 +5,7 @@ const YOUTUBE = "https://www.googleapis.com/youtube/v3/";
 const SCOPES = ["youtube.upload", "youtube.readonly"].map(name => "https://www.googleapis.com/auth/" + name);
 const SCHEMES = new Set(["smartbukatsu", "smartbukatsu-dev"]);
 const OWN_CHANNEL = YOUTUBE + "channels?part=snippet,status&mine=true";
+const ORIGINAL_CHANNEL_MESSAGE = "再開する動画を投稿した元のチャンネルを選んでください。";
 
 function channelInfo(channel) {
   return { channelId: channel.id, title: channel.snippet.title,
@@ -62,8 +63,11 @@ function oauthReturn(req, res) {
 }
 
 function createYoutubeUpload({ access, HttpsError, settings, http = fetch }) {
-  const fail = (code, message) => { throw new HttpsError(code, message); };
-  async function google(url, options) {
+  const fail = (code, message, details) => { throw new HttpsError(code, message, details); };
+  function failChannelLookup(reason, message, requiredChannelId) {
+    fail("failed-precondition", requiredChannelId ? ORIGINAL_CHANNEL_MESSAGE : message, { reason });
+  }
+  async function google(url, options, { connecting = false, requiredChannelId } = {}) {
     let response;
     try {
       response = await http(url, { ...options, redirect: "error", signal: AbortSignal.timeout(20000) });
@@ -72,10 +76,15 @@ function createYoutubeUpload({ access, HttpsError, settings, http = fetch }) {
     }
     if (response.ok) return response;
     const details = await response.json().catch(() => ({}));
-    if (details.error === "invalid_grant" || response.status === 401) {
+    const errors = details?.error?.errors;
+    if (connecting && response.status === 401 && Array.isArray(errors) &&
+        errors.some(error => error?.reason === "youtubeSignupRequired")) {
+      failChannelLookup("youtube-signup-required", "このGoogleアカウントにはYouTubeチャンネルがありません。", requiredChannelId);
+    }
+    if (details?.error === "invalid_grant" || response.status === 401) {
       throw new HttpsError("failed-precondition", "Google連携の有効期限が切れました。再連携してください。", { reconnect: true });
     }
-    if (response.status === 429 || /quota|limit/i.test(details.error?.errors?.[0]?.reason || "")) {
+    if (response.status === 429 || /quota|limit/i.test(errors?.[0]?.reason || "")) {
       fail("resource-exhausted", "YouTubeの利用上限に達しました。時間をおいて再開してください。");
     }
     fail(response.status >= 500 ? "unavailable" : "failed-precondition", "Googleが操作を受け付けませんでした。連携やチャンネルの状態を確認してください。");
@@ -126,11 +135,24 @@ function createYoutubeUpload({ access, HttpsError, settings, http = fetch }) {
       if (!grant.refresh_token || !SCOPES.every(scope => (grant.scope || "").split(" ").includes(scope))) {
         fail("failed-precondition", "投稿とチャンネル確認の両方の権限を許可してください。");
       }
-      const result = await (await google(OWN_CHANNEL, { headers: bearer(grant.access_token) })).json();
-      const channel = result.items?.[0];
-      if (!channel?.id || result.items.length !== 1) fail("failed-precondition", "投稿するYouTubeチャンネルを1件選択してください。");
+      const response = await google(OWN_CHANNEL, { headers: bearer(grant.access_token) },
+        { connecting: true, requiredChannelId: data.requiredChannelId });
+      const result = await response.json().catch(() => null);
+      if (Array.isArray(result?.items)) {
+        if (result.items.length === 0) {
+          failChannelLookup("youtube-channel-not-found", "このアカウントでは投稿先チャンネルを確認できませんでした。", data.requiredChannelId);
+        }
+        if (result.items.length > 1) {
+          fail("failed-precondition", data.requiredChannelId ? ORIGINAL_CHANNEL_MESSAGE : "投稿するYouTubeチャンネルを1件選択してください。");
+        }
+      }
+      const channel = Array.isArray(result?.items) ? result.items[0] : null;
+      if (typeof channel?.id !== "string" || !channel.id.trim() ||
+          typeof channel.snippet?.title !== "string" || !channel.snippet.title.trim()) {
+        fail("unavailable", "YouTubeから投稿先チャンネルの情報を取得できませんでした。もう一度お試しください。");
+      }
       if (data.requiredChannelId && data.requiredChannelId !== channel.id) {
-        fail("failed-precondition", "再開する動画を投稿した元のチャンネルを選んでください。");
+        fail("failed-precondition", ORIGINAL_CHANNEL_MESSAGE);
       }
       return { ...channelInfo(channel),
         connection: box("connection").seal({ refresh: grant.refresh_token, channelId: channel.id }) };

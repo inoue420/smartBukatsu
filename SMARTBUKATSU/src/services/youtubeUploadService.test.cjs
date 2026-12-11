@@ -30,12 +30,23 @@ function fixture() {
     },
   };
   const modules = {
-    "@react-native-async-storage/async-storage": storage, "expo-constants": {}, "expo-web-browser": {},
+    "@react-native-async-storage/async-storage": storage,
+    "expo-constants": { expoConfig: { scheme: "smartbukatsu" } },
+    "expo-web-browser": { openAuthSessionAsync: async () => state.authResult },
     "react-native": { Platform: { get OS() { return state.os ?? "ios"; } } },
     "../firebase": { auth: { currentUser: { uid: owner.uid } }, db: {}, cloudFunctions: {} },
     "firebase/functions": { httpsCallable: (_functions, name) => async data => {
       calls.push(data.action || name);
       if (name === "getYoutubeUploadAccess") return { data: { allowed: state.allowed } };
+      if (data.action === "authorize") {
+        return { data: { url: "https://example.test/oauth", state: "oauth-state", flow: "mock-flow" } };
+      }
+      if (data.action === "connect") {
+        state.requiredChannelId = data.requiredChannelId;
+        state.onConnect?.();
+        await state.waitForConnect;
+        return { data: grant };
+      }
       if (data.action === "start") {
         await state.waitForStart;
         if (state.failStart) throw new Error("start response lost");
@@ -74,6 +85,54 @@ function fixture() {
   }, setTimeout, URL });
   return { api: module.exports, state, projects, local, calls, chunks, writes };
 }
+
+test("OAuth cancel or a refused callback does not exchange a code or persist a connection", async () => {
+  const { api, state, calls, local } = fixture();
+  state.authResult = { type: "cancel" };
+  assert.equal(await api.connectYoutube(owner, () => {}), null);
+  state.authResult = { type: "success", url: "smartbukatsu://youtube-oauth?state=oauth-state&error=denied" };
+  await assert.rejects(api.connectYoutube(owner, () => {}), /Google連携が完了しませんでした/);
+  assert.deepEqual(calls, ["authorize", "authorize"]);
+  assert.equal(local.size, 0);
+});
+
+test("a late OAuth response cannot replace a connection after the upload screen has changed", async () => {
+  const { api, state, calls, local } = fixture();
+  state.authResult = { type: "success", url: "smartbukatsu://youtube-oauth?state=oauth-state&code=mock-code" };
+  let release, markStarted;
+  state.waitForConnect = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { markStarted = resolve; });
+  state.onConnect = markStarted;
+  let current = true;
+  const connecting = api.connectYoutube(owner, () => {
+    if (!current) throw new Error("利用画面が変わりました。");
+  }, "channel");
+  await started;
+  assert.deepEqual(calls, ["authorize", "connect"]);
+  assert.equal(state.requiredChannelId, "channel");
+  current = false;
+  release();
+  await assert.rejects(connecting, /利用画面が変わりました/);
+  assert.equal(local.size, 0);
+
+  current = true;
+  assert.equal(await api.connectYoutube(owner, () => {}, "channel"), grant);
+  assert.equal((await api.loadUpload(owner, "connection")).connection, grant.connection);
+});
+
+test("relinking to the original channel replaces the connection and preserves the pending upload", async () => {
+  const { api, state, calls } = fixture();
+  const pending = { projectId: "fixed-id", channelId: grant.channelId, session: "previous-session" };
+  await api.storeUpload(owner, "job", pending);
+  await api.storeUpload(owner, "connection", { teamId: owner.teamId, connection: "different-channel" });
+  state.authResult = { type: "success", url: "smartbukatsu://youtube-oauth?state=oauth-state&code=mock-code" };
+
+  assert.equal(await api.connectYoutube(owner, () => {}, pending.channelId), grant);
+  assert.equal(state.requiredChannelId, pending.channelId);
+  assert.equal((await api.loadUpload(owner, "connection")).connection, grant.connection);
+  assert.deepEqual({ ...await api.loadUploadRegistration(owner) }, pending);
+  assert.deepEqual(calls, ["authorize", "connect"]);
+});
 
 test("accepts a local video larger than 1 GiB and longer than 120 minutes", () => {
   const f = fixture();

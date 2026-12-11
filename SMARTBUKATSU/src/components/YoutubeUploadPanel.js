@@ -4,6 +4,7 @@ import NetInfo from "@react-native-community/netinfo";
 import Constants from "expo-constants";
 import * as ImagePicker from "expo-image-picker";
 import { ResizeMode, Video } from "expo-av";
+import { openBrowserAsync } from "expo-web-browser";
 import { checkVideo, connectYoutube, describeConnection, discardUploadRegistration, disconnectYoutube,
   getBackgroundUploadModule,
   getUploadedVideoUrl, inspectVideo, loadUpload, loadUploadRegistration, runUploadOperation, sendUpload,
@@ -14,6 +15,8 @@ const MOBILE_DATA_WARNING_BYTES = 1_000_000_000;
 const LONG_UPLOAD_DURATION_MS = 15 * 60 * 1000;
 const YOUTUBE_PHONE_VERIFICATION_URL = "https://www.youtube.com/verify";
 const YOUTUBE_FEATURE_ELIGIBILITY_URL = "https://www.youtube.com/account_features";
+const YOUTUBE_CHANNEL_CREATION_URL = "https://m.youtube.com/create_channel?chromeless=1&next=/channel_creation_done";
+const YOUTUBE_CHANNEL_HELP_URL = "https://support.google.com/youtube/answer/1646861?hl=ja";
 const missingTitleMessage = "動画名を入力してください。";
 const privacyLabels = { unlisted: "限定公開", public: "公開", private: "非公開" };
 const phases = { processing: "YouTubeで処理中", uploaded: "YouTubeで処理中", succeeded: "YouTubeの処理が完了",
@@ -65,7 +68,7 @@ export function YoutubeConnectionControl({ uid }) {
       } }])} />;
 }
 
-export default function YoutubeUploadPanel({ owner, draft, job, interrupted, allowed, locked = false,
+export default function YoutubeUploadPanel({ owner, draft, job, interrupted, allowed, hasVideoUrl = false, locked = false, isCurrentForm,
   onOperationStart, onJobLoaded, onJobLoadError, onApplyResult, onSelectionChange }) {
   const key = JSON.stringify([owner.uid, owner.teamId]);
   const live = useRef(false);
@@ -73,7 +76,8 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
   const backgroundTransfer = useRef(false);
   const recheckOnReturn = useRef(false);
   const callbacks = useRef({});
-  const [ready, setReady] = useState(false);
+  const [connectionLoad, setConnectionLoad] = useState("loading");
+  const ready = connectionLoad !== "loading";
   const [expanded, setExpanded] = useState(false);
   const [working, setWorking] = useState(false);
   const busy = working || locked;
@@ -81,7 +85,12 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
   const [connectionCheckFailed, setConnectionCheckFailed] = useState(false);
   const complete = !!getUploadedVideoUrl(job);
   const canResume = !!job?.session && !job.videoId;
+  const linkedToJobChannel = !!grant?.channelId && grant.channelId === job?.channelId;
+  const needsOriginalChannel = !complete && !!job?.channelId && !linkedToJobChannel;
   const showPanel = expanded || !!job || interrupted;
+  const canCreateChannel = allowed && showPanel && connectionLoad === "loaded" &&
+    !grant && !job && !interrupted && !hasVideoUrl;
+  const [channelGuide, setChannelGuide] = useState(null);
   const [source, setSource] = useState(null);
   const title = draft.title?.trim() ?? "";
   const [description, setDescription] = useState("");
@@ -99,21 +108,29 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
   const requiresEligibility = source?.duration > LONG_UPLOAD_DURATION_MS;
   const canPost = allowed && !!grant?.channelId && !!source && !!title && kids !== null && accepted &&
     (!requiresEligibility || longUploadsStatus === "allowed");
-  callbacks.current = { onOperationStart, onJobLoaded, onJobLoadError, onApplyResult, onSelectionChange, refreshEligibility, canPost, title };
+  callbacks.current = { onOperationStart, onJobLoaded, onJobLoadError, onApplyResult, onSelectionChange, refreshEligibility,
+    canPost, title, allowed, canCreateChannel, requiredChannelId: job?.channelId };
   let recordMessage;
   if (complete) recordMessage = "YouTube投稿済み。アプリへの登録は下の作成ボタンで確定します。";
   else if (!allowed) recordMessage = "投稿権限を確認できません。投稿記録を閉じるとURL入力に戻れます。";
-  else if (canResume) recordMessage = grant?.channelId ? "送信を続けるには「同じ投稿を再開」を押してください。" :
-    "元のYouTubeチャンネルに連携すると送信を再開できます。";
+  else if (needsOriginalChannel) recordMessage = "「元のチャンネルに再連携」から、投稿記録を残したまま元のYouTubeチャンネルに連携できます。";
+  else if (canResume && linkedToJobChannel) recordMessage = "送信を続けるには「同じ投稿を再開」を押してください。";
   else recordMessage = "投稿開始を確認できません。動画を確認して再試行するか、投稿記録を閉じてURL入力に戻れます。";
 
   useEffect(() => {
     live.current = true;
     let current = true;
     loadUpload(owner, "connection").then(connection => {
-      if (current) setGrant(connection);
-    }).catch(() => { if (current) setMessage("端末のGoogle連携情報を確認できません。"); })
-      .finally(() => { if (current) setReady(true); });
+      if (current) {
+        setGrant(connection);
+        setConnectionLoad("loaded");
+      }
+    }).catch(() => {
+      if (current) {
+        setConnectionLoad("failed");
+        setMessage("端末のGoogle連携情報を確認できません。");
+      }
+    });
     const subscription = AppState.addEventListener("change", state => {
       if (state === "background" && !backgroundTransfer.current) abort.current?.abort();
       if (state === "active" && recheckOnReturn.current) {
@@ -156,17 +173,20 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
     return () => { current = false; };
   }, [key, allowed, showPanel, grant]);
 
+  function isCurrent() {
+    return live.current && (isCurrentForm?.() ?? true);
+  }
   function check() {
-    if (!live.current) throw new Error("利用画面が変わりました。");
+    if (!isCurrent()) throw new Error("利用画面が変わりました。");
   }
   function reportError(error) {
-    if (!live.current) return;
+    if (!isCurrent()) return;
     if (error.details?.reconnect && grant) setGrant({ connection: grant.connection, requiresReconnect: true });
     setMessage(error.message || "操作に失敗しました。");
   }
 
   async function run(task, operation) {
-    if (!live.current || locked) return;
+    if (!isCurrent() || locked) return;
     if (activeOperations.has(key)) { setMessage("前の操作の終了後にもう一度お試しください。"); return; }
     activeOperations.add(key);
     setWorking(true);
@@ -189,20 +209,20 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
     }
     catch (error) { reportError(error); }
     finally {
-      if (started && live.current) {
+      if (started && isCurrent()) {
         try {
           const saved = await loadUploadRegistration(owner);
-          if (live.current) callbacks.current.onJobLoaded(saved, operation);
+          if (isCurrent()) callbacks.current.onJobLoaded(saved, operation);
         } catch {
-          if (live.current) callbacks.current.onJobLoadError();
+          if (isCurrent()) callbacks.current.onJobLoadError();
         }
       }
-      if (operation === "upload" && result?.videoId && live.current) {
+      if (operation === "upload" && result?.videoId && isCurrent()) {
         try { await status(result); }
         catch (error) { reportError(error); }
       }
       activeOperations.delete(key);
-      if (live.current) setWorking(false);
+      if (isCurrent()) setWorking(false);
     }
   }
   function selectSource(video) {
@@ -226,6 +246,45 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
       recheckOnReturn.current = false;
       if (live.current) setMessage("YouTubeの確認画面を開けませんでした。もう一度お試しください。");
     }
+  }
+  function connect() {
+    const requiredChannelId = job?.channelId;
+    const checkConnection = () => {
+      check();
+      if (!callbacks.current.allowed || callbacks.current.requiredChannelId !== requiredChannelId) {
+        throw new Error("投稿権限または投稿記録が変わりました。");
+      }
+    };
+    return run(async () => {
+      try {
+        checkConnection();
+        const connected = await connectYoutube(owner, checkConnection, requiredChannelId);
+        checkConnection();
+        if (connected) {
+          setGrant(connected);
+          setChannelGuide(null);
+        }
+      } catch (error) {
+        checkConnection();
+        const reason = error.details?.reason;
+        if (callbacks.current.canCreateChannel &&
+            (reason === "youtube-signup-required" || reason === "youtube-channel-not-found")) {
+          setChannelGuide(current => current === "instructions" ? current : "offer");
+        } else {
+          setChannelGuide(current => current === "offer" ? null : current);
+        }
+        throw error;
+      }
+    });
+  }
+  function openChannelPage(url) {
+    return run(async () => {
+      if (!callbacks.current.canCreateChannel) return;
+      const result = await openBrowserAsync(url, { createTask: false }).catch(() => null);
+      if (!result || result.type === "locked") {
+        throw new Error("YouTubeのページを開けませんでした。もう一度お試しください。");
+      }
+    });
   }
   async function pick() {
     const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["videos"], allowsEditing: false,
@@ -297,13 +356,26 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
   return <View style={s.panel}>
     {!showPanel ? <Button title="YouTubeへアップロード" disabled={busy} onPress={() => setExpanded(true)} /> : <>
       <Text style={s.heading}>YouTubeへアップロード</Text>
-      {grant?.title && <Text>投稿先　{grant.title}</Text>}
+      {!needsOriginalChannel && grant?.title && <Text>投稿先　{grant.title}</Text>}
       {ready && allowed && grant?.connection && !grant.channelId && !grant.requiresReconnect && connectionCheckFailed &&
         <Button title="投稿資格を再確認" disabled={busy} onPress={refreshEligibility} />}
-      {ready && allowed && !grant?.channelId && <Button title={grant ? "チャンネルに再連携" : "自分のYouTubeチャンネルを連携"} disabled={busy} onPress={() => run(async () => {
-        const connected = await connectYoutube(owner, check, job?.channelId); check(); if (connected) setGrant(connected);
-      })} />}
-      {allowed && grant?.channelId && !complete && !canResume && <>
+      {ready && allowed && (!grant?.channelId || needsOriginalChannel) && (!canCreateChannel || !channelGuide) &&
+        <Button title={job?.channelId ? "元のチャンネルに再連携" : grant ? "チャンネルに再連携" : "自分のYouTubeチャンネルを連携"}
+          disabled={busy} onPress={connect} />}
+      {canCreateChannel && (channelGuide === "instructions" ? <>
+        <Text>今お使いのGoogleアカウントで作成できます。動画の投稿に使うアカウントを選び、チャンネル名とハンドル（@から始まる名前）を設定してください。作成したらこの画面に戻ってください。</Text>
+        <Button title="YouTubeでチャンネルを作成" disabled={busy} onPress={() => openChannelPage(YOUTUBE_CHANNEL_CREATION_URL)} />
+        <Text>連携するときは、チャンネルを作成したGoogleアカウントを選んでください。</Text>
+        <Button title="作成したチャンネルを連携" disabled={busy} onPress={connect} />
+        <Button title="別のアカウントで連携" disabled={busy} onPress={connect} />
+        <Button title="YouTube公式ヘルプ" disabled={busy} onPress={() => openChannelPage(YOUTUBE_CHANNEL_HELP_URL)} />
+        <Button title="チャンネル作成の案内を閉じる" disabled={busy} onPress={() => { setChannelGuide(null); setMessage(""); }} />
+      </> : <>
+        <Button title={channelGuide === "offer" ? "チャンネルを作成" : "初めての方：YouTubeチャンネルを作成"}
+          disabled={busy} onPress={() => setChannelGuide("instructions")} />
+        {channelGuide === "offer" && <Button title="別のアカウントで連携" disabled={busy} onPress={connect} />}
+      </>)}
+      {allowed && grant?.channelId && !needsOriginalChannel && !complete && !canResume && <>
         {!review && <Button title={source ? "動画を選び直す" : "端末の動画を選ぶ"} disabled={busy} onPress={() => run(pick)} />}
         {source && <>
           <Text>{source.name}（{Math.ceil(source.duration / 60000)}分・{Math.ceil(source.size / 1048576)} MiB）</Text>
@@ -361,7 +433,7 @@ export default function YoutubeUploadPanel({ owner, draft, job, interrupted, all
         {complete ? <>
           <Button title="取得済みURLを入力欄に反映" disabled={locked} onPress={() => callbacks.current.onApplyResult(job)} />
           {allowed && grant?.channelId && <Button title="YouTubeの処理状況を確認" disabled={busy} onPress={() => run(() => status(job))} />}
-        </> : canResume && allowed && grant?.channelId && <Button title="同じ投稿を再開" disabled={busy} onPress={() => run(() => upload(false), "upload")} />}
+        </> : canResume && allowed && linkedToJobChannel && <Button title="同じ投稿を再開" disabled={busy} onPress={() => run(() => upload(false), "upload")} />}
         <Button title="端末の投稿記録を閉じる" disabled={busy} onPress={discard} />
       </>}
       {grant && <Button title="Google連携を解除" disabled={busy} onPress={() => Alert.alert("Google連携を解除しますか？",
