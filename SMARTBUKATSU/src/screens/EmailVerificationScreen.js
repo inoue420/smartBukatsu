@@ -19,6 +19,7 @@ const EmailVerificationScreen = () => {
     signOut,
     isEmailVerified,
     pendingRegistration,
+    createdTeamAccess,
     restartTeamRegistration,
   } = useAuth();
   const [activeAction, setActiveAction] = useState(null);
@@ -81,6 +82,8 @@ const EmailVerificationScreen = () => {
     });
 
   const isBusy = Boolean(activeAction);
+  const isOpeningTeam = createdTeamAccess?.status === "checking";
+  const retryRegistration = createdTeamAccess?.status === "retry";
 
   return (
     <SafeAreaView style={styles.container}>
@@ -90,11 +93,15 @@ const EmailVerificationScreen = () => {
         </View>
         <Text style={styles.title}>{isEmailVerified ? "登録を完了してください" : "メールアドレスを確認してください"}</Text>
         <Text style={styles.description}>
-          {isEmailVerified
-            ? "メールアドレスの確認は完了しています。下のボタンを押して登録を完了してください。"
-            : user?.email
-              ? "確認メールのリンクを開き、この画面で確認状態を再取得してください。チームへの参加・作成はメール確認後に完了します。"
-              : "確認に使えるメールアドレスを取得できませんでした。学校・家庭で管理されているアカウントの場合は、保護者・管理者に相談するか、利用が許可された別の方法をお試しください。"}
+          {isOpeningTeam
+            ? "チームを開いています…"
+            : retryRegistration
+              ? "チームは作成されました。登録の完了をもう一度お試しください。"
+              : isEmailVerified
+                ? "メールアドレスの確認は完了しています。下のボタンを押して登録を完了してください。"
+                : user?.email
+                  ? "確認メールのリンクを開き、この画面で確認状態を再取得してください。チームへの参加・作成はメール確認後に完了します。"
+                  : "確認に使えるメールアドレスを取得できませんでした。学校・家庭で管理されているアカウントの場合は、保護者・管理者に相談するか、利用が許可された別の方法をお試しください。"}
         </Text>
         <View style={styles.emailBox}>
           <Text style={styles.emailLabel}>送信先</Text>
@@ -114,11 +121,13 @@ const EmailVerificationScreen = () => {
           {activeAction === "refresh" ? (
             <ActivityIndicator color="#fff" />
           ) : (
-            <Text style={styles.primaryButtonText}>{isEmailVerified ? "登録を完了" : "確認状態を再取得"}</Text>
+            <Text style={styles.primaryButtonText}>
+              {retryRegistration ? "もう一度試す" : isEmailVerified ? "登録を完了" : "確認状態を再取得"}
+            </Text>
           )}
         </TouchableOpacity>
 
-        {isEmailVerified && pendingRegistration && (
+        {isEmailVerified && pendingRegistration && !createdTeamAccess && (
           <TouchableOpacity
             style={[styles.secondaryButton, isBusy && styles.disabledButton]}
             disabled={isBusy}

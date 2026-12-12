@@ -37,10 +37,13 @@ const roleLabels = {
 const TeamSelectScreen = ({ navigation }) => {
   const { pendingInvitation, clearInvitation, storageError } = useTeamInvitation();
   const { user, userName, activeTeamId, teamIds, selectTeam, createAndSelectTeam,
-    joinAndSelectTeam, signOut, isTeamSwitching } = useAuth();
+    joinAndSelectTeam, signOut, isTeamSwitching, createdTeamAccess, retryCreatedTeam,
+    teamAccessFailure } = useAuth();
   const { unreadByTeam } = useNotifications();
   const [teams, setTeams] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [teamListError, setTeamListError] = useState(false);
+  const teamListRequestRef = useRef(null);
   const [busyTeamId, setBusyTeamId] = useState(null);
   const [teamName, setTeamName] = useState("");
   const [sportCategory, setSportCategory] = useState("");
@@ -59,7 +62,7 @@ const TeamSelectScreen = ({ navigation }) => {
   const teamCount = teamIds?.length || 0;
   const maxTeamsPerUser = getMaxTeamsForMemberships(teams);
   const joinTeamLimit = getMaxTeamsForMemberships(teams, inviteCode);
-  const canCreateTeam = teamCount < maxTeamsPerUser;
+  const canCreateTeam = teamCount < maxTeamsPerUser && createdTeamAccess?.status !== "retry";
   const existingInviteTeam = teams.find(team => team.inviteCode === inviteCode.trim());
   const canJoinTeam = teamCount < joinTeamLimit || Boolean(existingInviteTeam);
   const canEnterInviteCode = teamCount < SHARP_RISE_MAX_TEAMS_PER_USER;
@@ -69,38 +72,55 @@ const TeamSelectScreen = ({ navigation }) => {
 
   const loadTeams = useCallback(async () => {
     if (!user?.uid) return;
+    const request = {};
+    teamListRequestRef.current = request;
     setIsLoading(true);
     try {
       const userTeams = await getUserTeams(user.uid);
-      setTeams(userTeams);
+      if (teamListRequestRef.current === request) {
+        setTeams(userTeams);
+        setTeamListError(false);
+      }
     } catch (error) {
-      console.log("所属チーム取得エラー:", error);
-      Alert.alert("エラー", "所属チームの取得に失敗しました。");
+      if (teamListRequestRef.current === request) {
+        console.log("所属チーム取得エラー:", error);
+        setTeamListError(true);
+      }
     } finally {
-      setIsLoading(false);
+      if (teamListRequestRef.current === request) setIsLoading(false);
     }
   }, [user?.uid]);
 
   useFocusEffect(
     useCallback(() => {
-      loadTeams();
+      void loadTeams();
+      return () => { teamListRequestRef.current = null; };
     }, [loadTeams, teamIds?.length, activeTeamId]),
   );
+
+  useEffect(() => {
+    if (!returnTeamId) return undefined;
+    const deadline = setTimeout(() => {
+      setReturnTeamId(null);
+      teamActionRef.current = false;
+      Alert.alert("チームを開けませんでした", "もう一度チームを選択してください。");
+    }, 3000);
+    return () => clearTimeout(deadline);
+  }, [returnTeamId]);
 
   useEffect(() => {
     if (!returnTeamId || activeTeamId !== returnTeamId || isTeamSwitching) return undefined;
 
     let timer;
-    let attempts = 0;
     const returnToWorkspaceHome = () => {
-      if (navigation.canGoBack()) {
+      const routeNames = navigation.getState()?.routeNames || [];
+      if (routeNames.includes("WorkspaceHome") && navigation.canGoBack()) {
         setReturnTeamId(null);
         teamActionRef.current = false;
         navigation.goBack();
         return;
       }
 
-      const routeNames = navigation.getState()?.routeNames || [];
       if (routeNames.includes("WorkspaceHome")) {
         setReturnTeamId(null);
         teamActionRef.current = false;
@@ -111,14 +131,7 @@ const TeamSelectScreen = ({ navigation }) => {
         return;
       }
 
-      attempts += 1;
-      if (attempts < 20) {
-        timer = setTimeout(returnToWorkspaceHome, 50);
-        return;
-      }
-
-      setReturnTeamId(null);
-      teamActionRef.current = false;
+      timer = setTimeout(returnToWorkspaceHome, 50);
     };
 
     timer = setTimeout(returnToWorkspaceHome, 50);
@@ -132,7 +145,14 @@ const TeamSelectScreen = ({ navigation }) => {
     setBusyTeamId(teamId);
     let selected = false;
     try {
-      await selectTeam(teamId);
+      if (teamId === createdTeamAccess?.teamId) {
+        const result = await retryCreatedTeam();
+        if (result.status !== "ready") return;
+        teamId = result.selectedTeamId === undefined ? teamId : result.selectedTeamId;
+      } else {
+        await selectTeam(teamId);
+      }
+      if (!teamId) return;
       setReturnTeamId(teamId);
       selected = true;
     } catch (error) {
@@ -146,6 +166,7 @@ const TeamSelectScreen = ({ navigation }) => {
 
   const handleCreateTeam = async () => {
     if (teamActionRef.current || teamActionsBusy) return;
+    if (createdTeamAccess?.status === "retry") return;
     if (!canCreateTeam) {
       return Alert.alert(
         "上限に達しています",
@@ -175,13 +196,16 @@ const TeamSelectScreen = ({ navigation }) => {
       setSportCategory("");
       setSportName("");
       setCustomSportName("");
-      await loadTeams();
+      if (result.status === "retry" || result.status === "denied") return;
       Alert.alert(
         "チームを作成しました",
         `招待コード: ${result.inviteCode}`,
       );
-      setReturnTeamId(result.teamId);
-      selected = true;
+      const selection = result.selectedTeamId === undefined ? result.teamId : result.selectedTeamId;
+      if (selection) {
+        setReturnTeamId(selection);
+        selected = true;
+      }
     } catch (error) {
       console.log("チーム作成エラー:", error);
       Alert.alert("エラー", error.message || "チームの作成に失敗しました。");
@@ -211,7 +235,7 @@ const TeamSelectScreen = ({ navigation }) => {
       const result = existingInviteTeam
         ? await selectTeam(existingInviteTeam.id).then(() => ({ teamId: existingInviteTeam.id }))
         : await joinAndSelectTeam(submittedInviteCode, userName);
-      await loadTeams();
+      void loadTeams();
       const remainingInvitation = completeTeamInvitation(pendingInvitation?.id, submittedInviteCode);
       setInviteCode(remainingInvitation?.code ?? "");
       Alert.alert("チームに参加しました", "選択中のチームを切り替えました。");
@@ -285,7 +309,7 @@ const TeamSelectScreen = ({ navigation }) => {
           <View style={styles.header}>
             <View style={styles.titleBox}>
               <Text style={styles.title}>チーム管理</Text>
-              <Text style={styles.subtitle}>所属 {teams.length} / {maxTeamsPerUser}</Text>
+              <Text style={styles.subtitle}>所属 {teamListError && !teams.length ? "—" : teams.length} / {maxTeamsPerUser}</Text>
             </View>
             <View style={styles.headerActions}>
               {canGoBack && (
@@ -313,6 +337,44 @@ const TeamSelectScreen = ({ navigation }) => {
               </TouchableOpacity>
             </View>
           </View>
+
+          {createdTeamAccess && (
+            <View style={styles.section} accessibilityLiveRegion="polite">
+              {createdTeamAccess.status === "checking" ? (
+                <>
+                  <ActivityIndicator />
+                  <Text style={styles.emptyText}>チームを開いています…</Text>
+                </>
+              ) : createdTeamAccess.status === "retry" ? (
+                <>
+                  <Text style={styles.emptyText}>チームは作成されました。通信状態を確認して、もう一度お試しください。</Text>
+                  <TouchableOpacity style={styles.primaryBtn} disabled={teamActionsBusy}
+                    onPress={() => handleSelectTeam(createdTeamAccess.teamId)}>
+                    <Text style={styles.primaryBtnText}>もう一度試す</Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <Text style={styles.emptyText}>チームは作成されましたが、このチームへの所属を確認できませんでした。</Text>
+              )}
+            </View>
+          )}
+          {teamAccessFailure && !createdTeamAccess && (
+            <View style={styles.section} accessibilityLiveRegion="polite">
+              <Text style={styles.emptyText}>
+                {teamAccessFailure === "retry"
+                  ? "所属を確認できませんでした。通信状態を確認して、もう一度チームを選択してください。"
+                  : "選択したチームへの所属を確認できませんでした。"}
+              </Text>
+            </View>
+          )}
+          {teamListError && (
+            <View style={styles.section} accessibilityLiveRegion="polite">
+              <Text style={styles.emptyText}>所属チームの取得に失敗しました。</Text>
+              <TouchableOpacity style={styles.primaryBtn} disabled={isLoading || teamActionsBusy} onPress={loadTeams}>
+                <Text style={styles.primaryBtnText}>一覧を再取得</Text>
+              </TouchableOpacity>
+            </View>
+          )}
 
           {!pendingInvitation && (isLoading ? (
             <View style={styles.loadingBox}>
@@ -361,7 +423,7 @@ const TeamSelectScreen = ({ navigation }) => {
                 );
               })}
 
-              {teams.length === 0 && (
+              {teams.length === 0 && !teamListError && (
                 <View style={styles.emptyBox}>
                   <Text style={styles.emptyText}>所属チームがありません。以前のチームが表示されない場合は、以前と同じログイン方法・アカウントでお試しください。</Text>
                 </View>

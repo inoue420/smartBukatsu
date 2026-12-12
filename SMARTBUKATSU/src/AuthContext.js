@@ -40,6 +40,25 @@ import { completeTeamInvitation } from "./hooks/useTeamInvitation";
 
 const AuthContext = createContext(null);
 const registrationStore = createPendingRegistrationStore(AsyncStorage);
+const TEAM_ACCESS_TIMEOUT_MS = 10000;
+
+async function checkCreatedTeamMembership(uid, teamId) {
+  let timer;
+  try {
+    const snapshot = await Promise.race([
+      getDocFromServer(doc(db, "teams", teamId, "members", uid)),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), TEAM_ACCESS_TIMEOUT_MS); }),
+    ]);
+    if (!snapshot || snapshot.metadata?.fromCache || snapshot.metadata?.hasPendingWrites) return { status: "retry" };
+    return snapshot.exists()
+      ? { status: "ready", data: snapshot.data() || {} }
+      : { status: "denied" };
+  } catch (error) {
+    return { status: error?.code === "permission-denied" ? "denied" : "retry" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
@@ -48,11 +67,10 @@ export function AuthProvider({ children }) {
   const [activeTeamId, setActiveTeamId] = useState(null);
   const [teamIds, setTeamIds] = useState([]);
   const [blockedUserUids, setBlockedUserUids] = useState([]);
-  const [role, setRole] = useState(null);
   const [membershipProfile, setMembershipProfile] = useState(null);
   const [adAgeConfirmation, setAdAgeConfirmation] = useState(null);
   const [hasSelectedTeam, setHasSelectedTeam] = useState(false);
-  const [teamAccessRevoked, setTeamAccessRevoked] = useState(false);
+  const [teamAccessFailure, setTeamAccessFailure] = useState(null);
   const [emailVerificationRequired, setEmailVerificationRequired] =
     useState(false);
   const [isEmailVerified, setIsEmailVerified] = useState(false);
@@ -66,7 +84,23 @@ export function AuthProvider({ children }) {
   const authFlowRef = useRef(null);
   const authUserRef = useRef(null);
   const teamSwitchRef = useRef(null);
+  const teamCreationRef = useRef(null);
+  const serverTeamIdRef = useRef(null);
+  const activeTeamIdRef = useRef(null);
+  const blockedTeamIdRef = useRef(null);
   const [isTeamSwitching, setIsTeamSwitching] = useState(false);
+  const [createdTeamAccess, setCreatedTeamAccess] = useState(null);
+
+  const updateActiveTeam = teamId => {
+    if (activeTeamIdRef.current === teamId) return;
+    activeTeamIdRef.current = teamId;
+    setMembershipProfile(null);
+    setActiveTeamId(teamId);
+  };
+  const clearTeamAccessFailure = () => {
+    blockedTeamIdRef.current = null;
+    setTeamAccessFailure(null);
+  };
 
   // Firebaseの認証状態を監視
   useEffect(() => {
@@ -74,6 +108,9 @@ export function AuthProvider({ children }) {
       authUserRef.current = u || null;
       setPushRegistrationSession(u?.uid);
       teamSwitchRef.current = null;
+      teamCreationRef.current = null;
+      serverTeamIdRef.current = null;
+      setCreatedTeamAccess(null);
       setIsTeamSwitching(false);
       setUser(u || null);
       setNameSuggestion(suggestion => suggestion?.uid === u?.uid ? suggestion : null);
@@ -84,15 +121,14 @@ export function AuthProvider({ children }) {
       setRegistrationReadFailed(false);
       setVerificationRequested(false);
       verificationActionRef.current = null;
-      setRole(null);
       setMembershipProfile(null);
       setAdAgeConfirmation(null);
-      setActiveTeamId(null);
+      updateActiveTeam(null);
       setTeamIds([]);
       setBlockedUserUids([]);
       setUserName(""); // リセット
       setHasSelectedTeam(false);
-      setTeamAccessRevoked(false);
+      clearTeamAccessFailure();
 
       if (!u?.uid) {
         setEmailVerificationRequired(false);
@@ -167,61 +203,115 @@ export function AuthProvider({ children }) {
 
       setTeamIds(normalizedTeamIds);
       setBlockedUserUids(normalizedBlockedUserUids);
-      setActiveTeamId(t || null);
+      const creation = teamCreationRef.current;
+      const serverSnapshot = !snap.metadata?.hasPendingWrites && !snap.metadata?.fromCache;
+      if (serverSnapshot) {
+        serverTeamIdRef.current = t;
+        if (creation?.result) creation.serverTeamId = t;
+      }
+      // A user snapshot can reflect the local batch before Firestore commits it.
+      if (!creation && !snap.metadata?.hasPendingWrites && t !== blockedTeamIdRef.current &&
+          (serverSnapshot || serverTeamIdRef.current === null)) {
+        if (serverSnapshot && t) clearTeamAccessFailure();
+        updateActiveTeam(t || null);
+      }
       // ★取得した名前をセット（名前がなければメールアドレスを表示）
       setUserName(data.name || user.email || "ゲスト");
 
-      if (!t && normalizedTeamIds.length === 1) {
+      if (!creation && serverSnapshot && !t && normalizedTeamIds.length === 1 &&
+          normalizedTeamIds[0] !== blockedTeamIdRef.current) {
         setDoc(ref, { activeTeamId: normalizedTeamIds[0] }, { merge: true });
       }
-    });
+    }, undefined, { includeMetadataChanges: true });
     return () => { active = false; unsub(); };
   }, [user?.uid]);
 
-  // チーム内での権限（role）を取得
+  const confirmedMembership = membershipProfile?.teamId === activeTeamId &&
+    membershipProfile?.uid === user?.uid ? membershipProfile.data : null;
+  const role = confirmedMembership?.role || null;
+
+  // The user profile supplies a selection. The member document grants entry.
   useEffect(() => {
-    if (!user?.uid || !activeTeamId) {
-      setRole(null);
-      setMembershipProfile(null);
-      return;
-    }
+    if (!user?.uid || !activeTeamId) return;
     const ref = doc(db, "teams", activeTeamId, "members", user.uid);
     let active = true;
-    setRole(null);
-    setMembershipProfile(null);
-    const handleAccessRevoked = () => {
-      if (!active) return;
-      setRole(null);
-      setMembershipProfile(null);
-      setActiveTeamId(null);
+    const isCurrent = () => active && authUserRef.current === user &&
+      activeTeamIdRef.current === activeTeamId;
+    let timer;
+    const handleAccessFailure = status => {
+      if (!isCurrent()) return;
+      clearTimeout(timer);
+      blockedTeamIdRef.current = activeTeamId;
+      updateActiveTeam(null);
       setHasSelectedTeam(false);
-      setTeamAccessRevoked(true);
+      setTeamAccessFailure(status);
     };
+    if (!confirmedMembership) timer = setTimeout(() => handleAccessFailure("retry"), TEAM_ACCESS_TIMEOUT_MS);
     const unsub = measuredOnSnapshot(
       "authMembership",
       ref,
       (snap) => {
-        if (!active) return;
+        if (!isCurrent() || snap.metadata?.fromCache || snap.metadata?.hasPendingWrites) return;
         if (!snap.exists()) {
-          handleAccessRevoked();
+          handleAccessFailure("denied");
           return;
         }
+        clearTimeout(timer);
         const data = snap.data() || {};
-        setRole(data.role || null);
         setMembershipProfile({ teamId: activeTeamId, uid: user.uid, data: { ...data, uid: user.uid } });
       },
       (error) => {
-        if (error?.code === "permission-denied") {
-          handleAccessRevoked();
-          return;
-        }
-        console.log("Team role subscription error:", error);
+        handleAccessFailure(error?.code === "permission-denied" ? "denied" : "retry");
       },
+      { includeMetadataChanges: true },
     );
-    return () => { active = false; unsub(); };
+    return () => { active = false; clearTimeout(timer); unsub(); };
   }, [user?.uid, activeTeamId]);
 
   const api = useMemo(() => {
+    const applyTeamSelection = (teamId, membership) => {
+      updateActiveTeam(teamId);
+      if (membership) {
+        setMembershipProfile({ teamId, uid: user.uid, data: { ...membership, uid: user.uid } });
+      }
+      setHasSelectedTeam(Boolean(teamId));
+      clearTeamAccessFailure();
+      setCreatedTeamAccess(null);
+    };
+    const saveCreatedTeam = async (current, save) => {
+      const previous = teamCreationRef.current;
+      const creation = { user: current, result: null };
+      teamCreationRef.current = creation;
+      try {
+        creation.result = await save();
+        return creation;
+      } catch (error) {
+        if (teamCreationRef.current === creation) teamCreationRef.current = previous;
+        throw error;
+      }
+    };
+    const confirmCreatedTeam = async creation => {
+      const { user: current, result } = creation;
+      const ensureCurrent = () => {
+        if (auth.currentUser !== current || authUserRef.current !== current ||
+            teamCreationRef.current !== creation) {
+          throw new Error("ログイン状態が変わりました。チームを選び直してください。");
+        }
+      };
+      ensureCurrent();
+      setCreatedTeamAccess({ ...result, status: "checking" });
+      const { status, data } = await checkCreatedTeamMembership(current.uid, result.teamId);
+      ensureCurrent();
+      if (status === "ready") {
+        const selectedTeamId = (creation.serverTeamId ?? result.teamId) || null;
+        teamCreationRef.current = null;
+        serverTeamIdRef.current = selectedTeamId || "";
+        applyTeamSelection(selectedTeamId, selectedTeamId === result.teamId ? data : null);
+        return { ...result, status, selectedTeamId };
+      }
+      setCreatedTeamAccess({ ...result, status });
+      return { ...result, status };
+    };
     const signIn = async (email, password) => {
       await signInWithEmailAndPassword(auth, email.trim(), password);
     };
@@ -388,19 +478,31 @@ export function AuthProvider({ children }) {
               await registrationStore.save(current.uid, { ...draft, profileSaved: true });
             }
             ensureCurrent();
-            const result = draft.role === "admin"
-              ? await createTeam(current.uid, draft.teamName, draft.userName, draft.sport, draft)
-              : await joinTeamWithInvite(current.uid, draft.inviteCode, draft.userName);
+            let creation = null;
+            if (draft.role === "admin") {
+              const saved = teamCreationRef.current;
+              creation = saved?.user === current && saved.result?.teamId === draft.teamId
+                ? saved
+                : await saveCreatedTeam(current,
+                  () => createTeam(current.uid, draft.teamName, draft.userName, draft.sport, draft));
+            }
+            const result = creation?.result ||
+              await joinTeamWithInvite(current.uid, draft.inviteCode, draft.userName);
             ensureCurrent();
-            await registrationStore.remove(current.uid);
+            try {
+              await registrationStore.remove(current.uid);
+            } catch (error) {
+              ensureCurrent();
+              if (creation) setCreatedTeamAccess({ ...result, status: "retry" });
+              throw error;
+            }
             ensureCurrent();
             if (draft.role === "member" && draft.invitationId) {
               completeTeamInvitation(draft.invitationId, draft.inviteCode);
             }
+            if (creation) await confirmCreatedTeam(creation);
+            else applyTeamSelection(result.teamId);
             setPendingRegistration(null);
-            setActiveTeamId(result.teamId);
-            setHasSelectedTeam(true);
-            setTeamAccessRevoked(false);
           }
           if (!draft && registrationReadFailed) {
             await retryRegistrationProfile();
@@ -423,6 +525,9 @@ export function AuthProvider({ children }) {
         throw new Error("先にメールアドレスの確認を完了してください。");
       }
       if (verificationActionRef.current) throw new Error("登録処理の完了までお待ちください。");
+      if (teamCreationRef.current?.result && pendingRegistration?.role === "admin") {
+        throw new Error("チームは作成済みです。登録の完了をもう一度お試しください。");
+      }
       const action = {};
       verificationActionRef.current = action;
       const ensureCurrent = () => {
@@ -453,7 +558,7 @@ export function AuthProvider({ children }) {
         if (verificationActionRef.current === action) verificationActionRef.current = null;
       }
     };
-    const runTeamSelection = async (save) => {
+    const runTeamSelection = async (save, confirm = false) => {
       if (!user?.uid || authUserRef.current !== user) {
         throw new Error("ユーザー情報を確認できませんでした。");
       }
@@ -468,11 +573,10 @@ export function AuthProvider({ children }) {
         if (teamSwitchRef.current !== request) {
           throw new Error("ログイン状態が変わりました。チームを選び直してください。");
         }
-        const teamId = result.teamId;
+        if (confirm) return await confirmCreatedTeam(result);
         // Reflect a successful save without waiting for the listener's render.
-        setActiveTeamId(teamId);
-        setHasSelectedTeam(true);
-        setTeamAccessRevoked(false);
+        teamCreationRef.current = null;
+        applyTeamSelection(result.teamId);
         return result;
       } finally {
         if (teamSwitchRef.current === request) {
@@ -481,12 +585,29 @@ export function AuthProvider({ children }) {
         }
       }
     };
-    const selectTeam = (teamId) => runTeamSelection(async (uid) => {
-      await switchActiveTeam(uid, teamId);
-      return { teamId };
-    });
+    const retryCreatedTeam = () => runTeamSelection(async () => {
+      const creation = teamCreationRef.current;
+      if (!creation?.result) {
+        throw new Error("作成したチームを確認できませんでした。");
+      }
+      return creation;
+    }, true);
+    const selectTeam = async teamId => {
+      const creation = teamCreationRef.current;
+      if (teamId === creation?.result?.teamId) {
+        const result = await retryCreatedTeam();
+        if (result.status !== "ready" || result.selectedTeamId !== teamId) {
+          throw new Error("このチームへの所属を確認できませんでした。");
+        }
+        return result;
+      }
+      return runTeamSelection(async (uid) => {
+        await switchActiveTeam(uid, teamId);
+        return { teamId };
+      });
+    };
     // These operations have already persisted membership and activeTeamId.
-    const runVerifiedTeamSelection = (save) => runTeamSelection(async (uid) => {
+    const runVerifiedTeamSelection = (save, confirm = false) => runTeamSelection(async (uid) => {
       if (registrationProfile) throw new Error("先に初回登録を完了してください。");
       if (auth.currentUser?.emailVerified !== true) {
         setVerificationRequested(true);
@@ -504,9 +625,14 @@ export function AuthProvider({ children }) {
         if (pendingRegistration) throw new Error("完了していない登録があります。確認画面で登録を完了してください。");
       }
       return save(uid);
-    });
+    }, confirm);
     const createAndSelectTeam = (teamName, name, sport) =>
-      runVerifiedTeamSelection((uid) => createTeam(uid, teamName, name, sport));
+      runVerifiedTeamSelection(uid => {
+        if (createdTeamAccess?.status === "retry") {
+          throw new Error("作成済みチームの所属確認をもう一度お試しください。");
+        }
+        return saveCreatedTeam(user, () => createTeam(uid, teamName, name, sport));
+      }, true);
     const joinAndSelectTeam = (inviteCode, name) =>
       runVerifiedTeamSelection((uid) => joinTeamWithInvite(uid, inviteCode, name));
     return {
@@ -514,7 +640,10 @@ export function AuthProvider({ children }) {
       userName, // ★追加：Contextで名前を配信
       loading,
       activeTeamId,
+      activeTeamMembershipPending: Boolean(activeTeamId && !confirmedMembership),
       isTeamSwitching,
+      createdTeamAccess,
+      retryCreatedTeam,
       teamIds,
       blockedUserUids,
       role,
@@ -523,11 +652,11 @@ export function AuthProvider({ children }) {
         adAgeConfirmation.minimumAgeConfirmed),
       adAdultConfirmed: Boolean(user?.uid && adAgeConfirmation?.uid === user.uid &&
         adAgeConfirmation.adultConfirmed),
-      currentMemberProfile: membershipProfile?.teamId === activeTeamId && membershipProfile?.uid === user?.uid
-        ? membershipProfile.data : null,
+      currentMemberProfile: confirmedMembership,
       isAdmin: role === "admin" || role === "owner", // ownerも管理者として扱うように強化
       teamSelectionRequired:
-        teamAccessRevoked || (teamIds.length > 1 && !hasSelectedTeam),
+        Boolean(createdTeamAccess || teamAccessFailure) || (teamIds.length > 1 && !hasSelectedTeam),
+      teamAccessFailure,
       emailVerificationRequired,
       isEmailVerified,
       pendingRegistration,
@@ -556,11 +685,12 @@ export function AuthProvider({ children }) {
     loading,
     activeTeamId,
     isTeamSwitching,
+    createdTeamAccess,
     teamIds,
     blockedUserUids,
     role,
     adAgeConfirmation,
-    membershipProfile,
+    confirmedMembership,
     hasSelectedTeam,
     emailVerificationRequired,
     isEmailVerified,
@@ -570,7 +700,7 @@ export function AuthProvider({ children }) {
     nameSuggestion,
     registrationReadFailed,
     verificationRequested,
-    teamAccessRevoked,
+    teamAccessFailure,
   ]);
 
   useEffect(() => {
