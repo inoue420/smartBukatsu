@@ -89,7 +89,7 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
     profiles.set(args[0], { name: args[2], emailVerificationRequired: true }); };
   const saveTeam = kind => async (...args) => { calls.push([kind, ...args]);
     if (env.beforeSave) await env.beforeSave(); if (env.teamFailure) throw new Error("team offline");
-    return { teamId: kind === "create" ? args[4].teamId : "joined-team" }; };
+    return { teamId: kind === "create" ? args[4]?.teamId || "new-team" : "joined-team" }; };
   const { AuthProvider } = load("src/AuthContext.js", { react: h.react,
     "./hooks/useTeamInvitation": { completeTeamInvitation: (...args) => calls.push(["completedInvitation", ...args]) },
     "@react-native-async-storage/async-storage": { __esModule: true, default: storage },
@@ -101,8 +101,14 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
       reload: async user => { calls.push(["reload"]); if (env.reloadWait) await env.reloadWait; user.emailVerified = env.verifiedOnReload; },
       sendEmailVerification: async () => { calls.push(["mail"]); if (env.mailFailure) throw new Error("mail offline"); },
       signOut: async () => { auth.currentUser = null; await callback(null); } },
-    "firebase/firestore": { doc: (_db, _name, uid) => uid, getDoc: async uid => ({ ...profileSnapshot(uid), metadata: { fromCache } }),
+    "firebase/firestore": { doc: (_db, name, uid, ...rest) => name === "teams" ? [uid, ...rest] : uid,
+      getDoc: async uid => ({ ...profileSnapshot(uid), metadata: { fromCache } }),
       getDocFromServer: async uid => {
+        if (Array.isArray(uid)) {
+          calls.push(["serverMembership", ...uid]);
+          if (env.checkMembership) return env.checkMembership();
+          return { exists: () => true, data: () => ({ role: "admin" }) };
+        }
         calls.push(["serverProfile", uid]);
         if (env.profileReadFailure) throw new Error("profile unavailable");
         return profileSnapshot(uid);
@@ -127,6 +133,9 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
       return name;
     }, createRegistrationTeamIdentity: () => ({ teamId: "stable-team", teamInviteCode: "Ab12Cd" }),
       createTeam: saveTeam("create"), joinTeamWithInvite: saveTeam("join"), switchActiveTeam: async (_uid, teamId) => { calls.push(["switch", teamId]); } },
+  }, "", {
+    setTimeout: callback => { env.membershipTimeout = callback; return 1; },
+    clearTimeout: () => { env.membershipTimeout = null; },
   });
   h.mount(() => AuthProvider({ children: null }));
   env.value = () => h.render().props.value;
@@ -371,9 +380,108 @@ test("failed local cleanup keeps the completed registration retryable with its o
   const remove = a.storage.removeItem; a.storage.removeItem = async () => { throw new Error("cleanup unavailable"); };
   await assert.rejects(a.value().refreshEmailVerification(), /cleanup unavailable/);
   assert.equal(a.value().emailVerificationPending, true); assert.equal(a.storage.values.size, 1);
+  await assert.rejects(a.value().restartTeamRegistration(), /作成済み/);
   a.storage.removeItem = remove; await a.value().refreshEmailVerification();
-  const writes = a.calls.filter(c => c[0] === "create"); assert.equal(writes[0][5].teamId, writes[1][5].teamId);
+  const writes = a.calls.filter(c => c[0] === "create");
+  assert.equal(writes.length, 1);
+  assert.equal(a.value().activeTeamId, writes[0][5].teamId);
   assert.equal(a.value().emailVerificationPending, false); a.h.unmount();
+});
+
+test("initial creation waits for server membership and retries only that read after a timeout", async () => {
+  const a = await authHarness();
+  await a.signup("admin");
+  a.verifiedOnReload = true;
+  const pending = deferred();
+  a.checkMembership = () => pending.promise;
+  const creating = a.value().refreshEmailVerification();
+  await tick();
+  const profileListener = a.subscriptions.find(sub => sub.name === "authUser");
+  const profile = { activeTeamId: "stable-team", teamIds: ["stable-team"] };
+  profileListener.next({ exists: () => true, data: () => profile, metadata: { hasPendingWrites: true } });
+  assert.equal(a.value().activeTeamId, null);
+  assert.equal(a.value().emailVerificationPending, true);
+  assert.equal(a.value().createdTeamAccess.status, "checking");
+  assert.equal(a.subscriptions.some(sub => sub.name === "authMembership"), false);
+  a.membershipTimeout();
+  await creating;
+  assert.equal(a.value().emailVerificationPending, false);
+  assert.equal(a.value().createdTeamAccess.status, "retry");
+
+  a.checkMembership = () => ({ exists: () => true, data: () => ({ role: "admin" }) });
+  assert.equal((await a.value().retryCreatedTeam()).status, "ready");
+  assert.equal(a.value().activeTeamId, "stable-team");
+  assert.equal(a.value().teamSelectionRequired, false);
+  assert.equal(a.calls.filter(call => call[0] === "create").length, 1);
+  pending.resolve({ exists: () => false });
+  await tick();
+  assert.equal(a.value().activeTeamId, "stable-team");
+  const checks = a.calls.filter(call => call[0] === "serverMembership");
+  assert.deepEqual(checks, [
+    ["serverMembership", "stable-team", "members", "synthetic"],
+    ["serverMembership", "stable-team", "members", "synthetic"],
+  ]);
+
+  // Delayed profile and cache snapshots cannot undo a confirmed selection.
+  profileListener.next({ exists: () => true, data: () => ({}), metadata: { hasPendingWrites: true } });
+  assert.equal(a.value().activeTeamId, "stable-team");
+  emitProfile(a, profile);
+  profileListener.next({ exists: () => true, data: () => ({}), metadata: { fromCache: true } });
+  assert.equal(a.value().activeTeamId, "stable-team");
+  const member = a.subscriptions.findLast(sub => sub.name === "authMembership");
+  member.next({ exists: () => false, metadata: { fromCache: true } });
+  assert.equal(a.value().activeTeamId, "stable-team");
+  member.next({ exists: () => false, metadata: { fromCache: false } });
+  assert.equal(a.value().activeTeamId, null);
+  assert.equal(a.value().teamSelectionRequired, true);
+  a.h.unmount();
+});
+
+test("server permission denial after creation returns to team selection", async () => {
+  const a = await authHarness();
+  await a.signup("admin");
+  a.verifiedOnReload = true;
+  a.checkMembership = () => { throw Object.assign(new Error("denied"), { code: "permission-denied" }); };
+  await a.value().refreshEmailVerification();
+  emitProfile(a, { activeTeamId: "stable-team", teamIds: ["stable-team"] });
+  assert.equal(a.value().activeTeamId, null);
+  assert.equal(a.value().createdTeamAccess.status, "denied");
+  assert.equal(a.value().emailVerificationPending, false);
+  assert.equal(a.value().teamSelectionRequired, true);
+  const restarted = await authHarness(a.storage, a.current, {
+    activeTeamId: "stable-team", teamIds: ["stable-team"], emailVerificationRequired: true,
+  });
+  emitProfile(restarted, { activeTeamId: "stable-team", teamIds: ["stable-team"], emailVerificationRequired: true });
+  assert.equal(restarted.value().emailVerificationPending, false);
+  assert.equal(restarted.value().activeTeamMembershipPending, true);
+  const member = restarted.subscriptions.findLast(sub => sub.name === "authMembership");
+  member.error({ code: "permission-denied" });
+  assert.equal(restarted.value().activeTeamId, null);
+  assert.equal(restarted.value().teamSelectionRequired, true);
+  assert.equal(restarted.calls.some(call => call[0] === "create"), false);
+  restarted.h.unmount();
+  a.h.unmount();
+});
+
+test("creation from team management can reopen the saved team without a second save or switch", async () => {
+  const owner = { uid: "owner", emailVerified: true };
+  const profile = { activeTeamId: "old-team", teamIds: ["old-team"] };
+  const a = await authHarness(storageEnvironment(), owner, profile);
+  emitProfile(a, profile);
+  a.checkMembership = () => { throw new Error("offline"); };
+  const result = await a.value().createAndSelectTeam("Synthetic team", "Owner", input("admin").sport);
+  assert.equal(result.status, "retry");
+  assert.equal(a.value().activeTeamId, "old-team");
+  assert.equal(a.value().createdTeamAccess.teamId, "new-team");
+  await assert.rejects(a.value().createAndSelectTeam("Synthetic team", "Owner", input("admin").sport), /作成済み/);
+
+  a.checkMembership = () => ({ exists: () => true, data: () => ({ role: "admin" }) });
+  await a.value().retryCreatedTeam();
+  assert.equal(a.value().activeTeamId, "new-team");
+  assert.equal(a.value().createdTeamAccess, null);
+  assert.equal(a.calls.filter(call => call[0] === "create").length, 1);
+  assert.equal(a.calls.filter(call => call[0] === "switch").length, 0);
+  a.h.unmount();
 });
 
 for (const os of ["android", "ios"]) test(`${os}: confirmation screen reports a join failure and offers a retry`, async () => {

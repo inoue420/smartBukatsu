@@ -32,7 +32,7 @@ function componentHarness() {
   };
   const render = () => { let passes = 0; while (dirty) { assert.ok(++passes < 40, "component did not settle"); dirty = false; cursor = 0; effects = []; tree = component({ children: null }); effects.forEach(fn => fn()); } return tree; };
   const find = (predicate, node = tree) => { if (!node || typeof node !== "object") return null; if (predicate(node)) return node;
-    for (const child of Array.isArray(node) ? node : node.children || []) { const result = find(predicate, child); if (result) return result; } return null; };
+    for (const child of Array.isArray(node) ? node : node.children || []) { const result = find(predicate, child ?? null); if (result) return result; } return null; };
   return { react: { __esModule: true, default: react, ...react }, render, find,
     mount(fn) { component = fn; return render(); }, update() { dirty = true; return render(); }, unmount() { slots.forEach(slot => slot.cleanup?.()); } };
 }
@@ -77,9 +77,9 @@ test("offline empty setting resolves after reconnection without starting legacy 
   assert.equal(values.length, 1);
 });
 
-function appHarness() {
+function appHarness(initialAuth) {
   const h = componentHarness(), calls = [], gate = gateEnvironment();
-  let auth = { user: { uid: "member" }, userName: "User", activeTeamId: "a", selectTeam: idle };
+  let auth = initialAuth || { user: { uid: "member" }, userName: "User", activeTeamId: "a", selectTeam: idle };
   const watch = name => (...args) => { const sub = { name, args, stops: 0 }; calls.push(sub); return () => sub.stops++; };
   const legacyNames = ["Projects", "HighlightProjects", "DailyReports", "Notices", "WorkspacePosts", "PersonalEvents", "ClubEvents", "TagGroups"];
   const hook = load(path.join(root, "src/hooks/useHistoryData.js"), { react: h.react, "../utils/historyLoading": historyUtils,
@@ -152,10 +152,14 @@ test("A -> B -> A resumes legacy data for absent settings and ignores old team c
   h.unmount(); assert.ok(calls.every(sub => sub.stops === 1)); assert.ok(gate.calls.every(sub => sub.stops === 1));
 });
 
-async function authHarness() {
+async function authHarness(profile = { activeTeamId: "a", teamIds: ["a", "b", "c"] }) {
   const h = componentHarness(), calls = [], switches = [], savedOperations = []; let authCallback;
+  const timers = new Map();
+  let timerId = 0;
   const auth = { currentUser: null };
-  const sdk = { doc: (...args) => args, getDoc: async () => ({ exists: () => true, data: () => ({}) }), setDoc: async () => {}, serverTimestamp: idle };
+  const sdk = { doc: (...args) => args, getDoc: async () => ({ exists: () => true, data: () => ({}) }),
+    getDocFromServer: async () => ({ exists: () => true, data: () => ({ role: "admin" }) }),
+    setDoc: async () => {}, serverTimestamp: idle };
   const { AuthProvider } = load(path.join(root, "src/AuthContext.js"), { react: h.react,
     "./hooks/useTeamInvitation": { completeTeamInvitation: () => null },
     "./utils/registrationProfile": registrationProfile,
@@ -167,12 +171,79 @@ async function authHarness() {
     "./services/firestoreSubscription": { measuredOnSnapshot: (name, ref, next, error) => { const sub = { name, ref, next, error }; calls.push(sub); return idle; } },
     "./services/firestoreService": { switchActiveTeam: (uid, teamId) => { const result = deferred(); switches.push({ uid, teamId, ...result }); return result.promise; },
       ...Object.fromEntries(["createTeam", "joinTeamWithInvite"].map(name => [name, (...args) => { const result = deferred(); savedOperations.push({ name, args, ...result }); return result.promise; }])) },
+  }, "", {
+    setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
+    clearTimeout(id) { timers.delete(id); },
   });
   h.mount(AuthProvider); await authCallback({ uid: "member", emailVerified: true }); h.render();
   const user = calls.find(sub => sub.name === "authUser");
-  user.next({ exists: () => true, data: () => ({ activeTeamId: "a", teamIds: ["a", "b", "c"] }) }); h.render();
-  return { h, calls, switches, savedOperations, user, value: () => h.render().props.value, changeUser: authCallback };
+  user.next({ exists: () => true, data: () => profile }); h.render();
+  return { h, calls, switches, savedOperations, user, timers, value: () => h.render().props.value, changeUser: authCallback };
 }
+
+test("a saved team ID at startup does not register Home or start workspace reads before server confirmation", async () => {
+  const profile = { activeTeamId: "a", teamIds: ["a"] };
+  const a = await authHarness(profile);
+  const app = appHarness(a.value());
+  const screen = name => app.h.find(node => node.type === "Screen" && node.props.name === name);
+  assert.equal(screen("WorkspaceHome"), null);
+  assert.equal(app.calls.some(call => call.name === "TeamData"), false);
+  assert.ok(screen("LoadingTeam"));
+  const member = a.calls.findLast(sub => sub.name === "authMembership");
+  member.next({ exists: () => true, data: () => ({ role: "admin" }), metadata: { fromCache: true } });
+  app.update(a.value());
+  assert.equal(screen("WorkspaceHome"), null);
+  member.next({ exists: () => false, metadata: { fromCache: false } });
+  a.user.next({ exists: () => true, data: () => profile });
+  app.update(a.value());
+  assert.ok(screen("TeamSelect"));
+  assert.equal(screen("WorkspaceHome"), null);
+  assert.equal(app.calls.some(call => call.name === "TeamData"), false);
+  app.h.unmount();
+  a.h.unmount();
+});
+
+test("startup membership timeout allows another selection, and only server confirmation opens Home", async () => {
+  const profile = { activeTeamId: "a", teamIds: ["a"] };
+  const a = await authHarness(profile);
+  const app = appHarness(a.value());
+  const screen = name => app.h.find(node => node.type === "Screen" && node.props.name === name);
+  const [timeout] = a.timers.values();
+  timeout.fn();
+  app.update(a.value());
+  assert.ok(screen("TeamSelect"));
+  assert.equal(a.value().teamAccessFailure, "retry");
+  assert.equal(screen("WorkspaceHome"), null);
+  const selecting = a.value().selectTeam("a");
+  a.switches[0].resolve();
+  await selecting;
+  app.update(a.value());
+  assert.ok(screen("LoadingTeam"));
+  const member = a.calls.findLast(sub => sub.name === "authMembership");
+  member.next({ exists: () => true, data: () => ({ role: "member" }), metadata: { fromCache: false } });
+  app.update(a.value());
+  assert.ok(screen("WorkspaceHome"));
+  assert.equal(app.calls.some(call => call.name === "TeamData"), true);
+  app.h.unmount();
+  a.h.unmount();
+});
+
+test("creation accepts a different confirmed selection without waiting for its own ID to arrive", async () => {
+  const a = await authHarness({ activeTeamId: "a", teamIds: ["a"] });
+  const creating = a.value().createAndSelectTeam("New team", "Owner", {});
+  a.savedOperations[0].resolve({ teamId: "new-team", type: "create" });
+  await creating;
+  assert.equal(a.value().activeTeamId, "new-team");
+  const serverSelection = { activeTeamId: "b", teamIds: ["a", "b", "new-team"] };
+  a.user.next({ exists: () => true, data: () => serverSelection, metadata: { fromCache: true } });
+  assert.equal(a.value().activeTeamId, "new-team");
+  a.user.next({ exists: () => true, data: () => serverSelection, metadata: { fromCache: false } });
+  assert.equal(a.value().activeTeamId, "b");
+  assert.equal(a.value().activeTeamMembershipPending, true);
+  a.calls.findLast(sub => sub.name === "authMembership").next({ exists: () => true, data: () => ({ role: "member" }) });
+  assert.equal(a.value().activeTeamMembershipPending, false);
+  a.h.unmount();
+});
 test("AuthProvider rejects concurrent switches before another write starts and reflects only successful saves", async () => {
   const a = await authHarness(), initial = a.value(), selecting = initial.selectTeam("b");
   assert.equal(a.value().isTeamSwitching, true);
@@ -206,11 +277,11 @@ test('AuthProvider shares its existing membership snapshot and clears identity a
   assert.equal(a.value().currentMemberProfile.role, 'member');await a.changeUser(null);a.h.render();assert.equal(a.value().currentMemberProfile, null);a.h.unmount();
 });
 
-async function screenHarness(os = "android", canGoBack = true) {
+async function screenHarness(os = "android", canGoBack = true, fetchTeams) {
   const h = componentHarness(), pending = [], savedOperations = [], alerts = [], timers = new Map(), navigations = [];
   let timerId = 0, auth = { user: { uid: "member" }, userName: "User", activeTeamId: "a", teamIds: ["a", "b", "c"] };
   auth.selectTeam = teamId => { const result = deferred(); pending.push({ teamId, ...result }); return result.promise; };
-  for (const name of ["createAndSelectTeam", "joinAndSelectTeam"]) auth[name] = (...args) => {
+  for (const name of ["createAndSelectTeam", "joinAndSelectTeam", "retryCreatedTeam"]) auth[name] = (...args) => {
     const result = deferred(); savedOperations.push({ name, args, ...result }); return result.promise;
   };
   const navigation = { canGoBack: () => canGoBack, goBack: () => navigations.push(auth.activeTeamId),
@@ -224,17 +295,22 @@ async function screenHarness(os = "android", canGoBack = true) {
     "../components/AccountDeletionAction": { __esModule: true, default: "AccountDeletionAction" },
     "../constants/sportsCategories": { CUSTOM_SPORT_OPTIONS: new Set(), SPORT_CATEGORIES: [{ id: "sports", label: "Sports" }], getSportsForCategory: () => ["Soccer"] },
     "../services/firestoreService": { getMaxTeamsForMemberships: () => 5, SHARP_RISE_MAX_TEAMS_PER_USER: 100,
-      getUserTeams: async () => ["a", "b", "c"].map(id => ({ id, name: id.toUpperCase() })) },
+      getUserTeams: fetchTeams || (async () => ["a", "b", "c"].map(id => ({ id, name: id.toUpperCase() }))) },
   };
   const { default: Screen } = load(path.join(root, "src/screens/TeamSelectScreen.js"), modules, "", {
-    setTimeout(fn) { timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); },
+    setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; }, clearTimeout(id) { timers.delete(id); },
   });
   h.mount(() => Screen({ navigation })); await tick(); h.render();
   return { h, pending, savedOperations, alerts, timers, navigations,
     input: placeholder => h.find(node => node.type === "TextInput" && node.props.placeholder.startsWith(placeholder)),
     action: text => h.find(node => node.type === "TouchableOpacity" && node.children.some(child => child?.type === "Text" && child.children.includes(text))),
     button: id => h.find(node => node.type === "TouchableOpacity" && node.props.key === id),
-    update(values) { auth = { ...auth, ...values }; h.update(); }, flush() { for (const [id, fn] of timers) { timers.delete(id); fn(); } h.render(); } };
+    update(values) { auth = { ...auth, ...values }; h.update(); }, flush(maxDelay = 50) {
+      for (const [id, { fn, delay }] of [...timers]) {
+        if (delay <= maxDelay && timers.delete(id)) fn();
+      }
+      h.render();
+    } };
 }
 for (const os of ["android", "ios"]) {
   test(`${os}: repeated taps are blocked through target reflection; home waits for the requested team`, async () => {
@@ -258,6 +334,83 @@ test("initial team selection resets to home only after the requested team is ref
   const s = await screenHarness("android", false), selecting = s.button("b").props.onPress();
   s.pending[0].resolve(); await selecting; s.h.render(); s.flush(); assert.equal(s.navigations.length, 0);
   s.update({ activeTeamId: "b" }); s.flush(); assert.deepEqual(s.navigations, [{ teamId: "b", route: "WorkspaceHome" }]); s.h.unmount();
+});
+
+test("a selection that never becomes active times out and enables another tap", async () => {
+  const s = await screenHarness("ios", false);
+  const selecting = s.button("b").props.onPress();
+  s.pending[0].resolve();
+  await selecting;
+  s.h.render();
+  assert.equal(s.button("b").props.disabled, true);
+  s.flush(3000);
+  assert.equal(s.button("b").props.disabled, false);
+  assert.equal(s.alerts.length, 1);
+  assert.equal(s.navigations.length, 0);
+  s.h.unmount();
+});
+
+test("overlapping list reads apply only the latest result and show a single retry on failure", async () => {
+  const reads = [];
+  const s = await screenHarness("ios", false, () => {
+    const read = deferred();
+    reads.push(read);
+    return read.promise;
+  });
+  s.update({ activeTeamId: "b" });
+  reads[1].resolve([{ id: "b", name: "B" }]);
+  await tick();
+  reads[0].reject(new Error("stale read failed"));
+  await tick();
+  s.h.render();
+  assert.ok(s.button("b"));
+  assert.equal(s.action("一覧を再取得"), null);
+  assert.equal(s.alerts.length, 0);
+
+  s.update({ activeTeamId: "a" });
+  s.update({ activeTeamId: "c" });
+  reads[2].reject(new Error("stale read failed"));
+  reads[3].reject(new Error("current read failed"));
+  await tick();
+  s.h.render();
+  assert.ok(s.action("一覧を再取得"));
+  assert.ok(s.button("b"));
+  assert.equal(s.alerts.length, 0);
+  s.h.unmount();
+});
+
+for (const os of ["ios", "android"]) {
+  test(`${os}: team access denial and a failed first list read still allow list recovery`, async () => {
+    let failed = true;
+    const s = await screenHarness(os, false, async () => {
+      if (failed) throw new Error("list offline");
+      return [{ id: "b", name: "Other team" }];
+    });
+    s.update({ createdTeamAccess: { teamId: "new-team", status: "denied" } });
+    assert.ok(s.action("一覧を再取得"));
+    assert.equal(s.h.find(node => node.type === "Text" &&
+      node.children.some(value => typeof value === "string" && value.startsWith("所属チームがありません"))), null);
+    failed = false;
+    await s.action("一覧を再取得").props.onPress();
+    s.h.render();
+    assert.ok(s.button("b"));
+    assert.equal(s.action("一覧を再取得"), null);
+    s.h.unmount();
+  });
+}
+
+test("the retry button opens a saved team without starting another creation or selection write", async () => {
+  const s = await screenHarness("ios", false);
+  s.update({ createdTeamAccess: { teamId: "b", status: "retry" } });
+  const retry = s.action("もう一度試す").props.onPress();
+  assert.equal(s.savedOperations[0].name, "retryCreatedTeam");
+  assert.equal(s.pending.length, 0);
+  s.savedOperations[0].resolve({ teamId: "b", status: "ready" });
+  await retry;
+  s.update({ activeTeamId: "b", createdTeamAccess: null });
+  s.flush();
+  assert.deepEqual(s.navigations, [{ teamId: "b", route: "WorkspaceHome" }]);
+  s.h.unmount();
 });
 
 for (const operation of ["create", "join"]) {

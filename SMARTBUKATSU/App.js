@@ -91,6 +91,7 @@ function AppContent() {
     userName,
     currentMemberProfile,
     activeTeamId,
+    activeTeamMembershipPending,
     emailVerificationPending,
     registrationProfile,
     teamSelectionRequired,
@@ -160,7 +161,7 @@ function AppContent() {
   const optimize = Boolean(loadingStateResolved && loadingState.ready && loadingState.enabled && loadingState.schemaVersion === 1);
   const separateReads = Boolean(optimize && loadingState?.separateReads);
   const readStateAvailable = Boolean(loadingStateResolved && loadingState.schemaVersion === 1);
-  const authorized = Boolean(user && activeTeamId && !emailVerificationPending);
+  const authorized = Boolean(user && activeTeamId && !emailVerificationPending && !activeTeamMembershipPending);
   // A selection belongs to one team/account visit. Do not clear a child's
   // selection in a parent effect, which runs after the child's mount effects.
   const workspaceScope = useMemo(() => ({}), [activeTeamId, user?.uid, authorized]);
@@ -518,7 +519,7 @@ function AppContent() {
           <Stack.Screen name="EmailVerification" component={EmailVerificationScreen} />
         ) : teamSelectionRequired || pendingInvitation ? (
           <Stack.Screen name="TeamSelect" component={TeamSelectScreen} />
-        ) : !activeTeamId && isResolvingTeam ? (
+        ) : activeTeamMembershipPending || (!activeTeamId && isResolvingTeam) ? (
           <Stack.Screen name="LoadingTeam">
             {() => (
               <View
@@ -533,7 +534,7 @@ function AppContent() {
                 <Text
                   style={{ color: "#fff", marginTop: 15, fontWeight: "bold" }}
                 >
-                  アカウントを設定中...
+                  {activeTeamMembershipPending ? "チームへの所属を確認しています…" : "アカウントを設定中..."}
                 </Text>
               </View>
             )}
