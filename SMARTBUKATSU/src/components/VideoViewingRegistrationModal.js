@@ -8,9 +8,11 @@ import {
 } from "../services/videoViewingService";
 import { viewingPermissions, hasViewingTags, ownPrivateTagCount } from "../utils/videoViewingGuidance";
 
+const VIEWING_MODAL_ORIENTATIONS = ["portrait", "landscape", "landscape-left", "landscape-right"];
+
 export function ViewingProjectPicker({ projects, onSelect, onClose }) {
   return (
-    <Modal visible transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible transparent animationType="slide" onRequestClose={onClose} supportedOrientations={VIEWING_MODAL_ORIENTATIONS}>
       <View style={styles.overlay}>
         <View style={styles.dialog}>
           <Text style={styles.heading}>開く閲覧用プロジェクトを選択</Text>
@@ -106,7 +108,7 @@ export default function VideoViewingRegistrationModal({ teamId, videos, viewer, 
   };
   // Keep the same native Modal mounted when advancing to the existing form.
   if (promptActive) return (
-    <Modal visible transparent animationType="slide" onRequestClose={close}>
+    <Modal visible transparent animationType="slide" onRequestClose={close} supportedOrientations={VIEWING_MODAL_ORIENTATIONS}>
       <View style={styles.overlay}>
         <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={styles.dialog}>
           <Text style={styles.heading}>タグを公開しました</Text>
@@ -124,7 +126,7 @@ export default function VideoViewingRegistrationModal({ teamId, videos, viewer, 
     </Modal>
   );
   return (
-    <Modal visible transparent animationType="slide" onRequestClose={close}>
+    <Modal visible transparent animationType="slide" onRequestClose={close} supportedOrientations={VIEWING_MODAL_ORIENTATIONS}>
       <View style={styles.overlay}>
         <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={styles.dialog}>
           <Text style={styles.heading}>閲覧用プロジェクトに追加</Text>
