@@ -31,8 +31,16 @@ test("only this app's invitation URLs are accepted; code case is preserved", () 
 test("share text contains both actionable links, fallback code and registration guidance", () => {
   const message = invitationMessage("Synthetic team", "Ab12Cd");
   const urls = message.match(/https:\/\/[^\s]+/g);
-  assert.equal(urls.length, 2); urls.forEach(url => assert.equal(parseInvitationUrl(url), "Ab12Cd"));
-  assert.match(message, /①.*インストール/); assert.match(message, /②.*戻って/);
+  assert.deepEqual(urls, [
+    "https://sharprise.jp/smartbukatsu/install/?code=Ab12Cd",
+    `${INVITE_PAGE}?code=Ab12Cd`
+  ]);
+  assert.equal(parseInvitationUrl(urls[0]), "");
+  assert.equal(parseInvitationUrl(urls[1]), "Ab12Cd");
+  assert.match(message, /① アプリをインストール/);
+  assert.match(message, /このメッセージに戻って②を押してください/);
+  assert.match(message, /② チームに参加する/);
+  assert.match(message, /「アプリを開いて参加する」/);
   assert.match(message, /確認メール/); assert.match(message, /招待コード：Ab12Cd/);
   assert.match(message, /Google・Apple・メール/);
   assert.throws(() => invitationMessage("Synthetic", "読み込み中..."));
@@ -403,19 +411,63 @@ test("share waits for the matching team's name/code and ignores a previous team'
 });
 
 const website = process.env.SMARTBUKATSU_WEBSITE_ROOT;
-test("web invitation passes exactly the same case-sensitive code to Play and the app, rejects duplicate codes", { skip: !website }, async () => {
+function runInvitationPage(page, search, navigator = {}) {
+  const html = fs.readFileSync(path.join(website, "smartbukatsu", page, "index.html"), "utf8");
   const script = fs.readFileSync(path.join(website, "smartbukatsu/invite/invite.js"), "utf8");
-  for (const search of ["?code=Ab12Cd", "?code=Ab12Cd&code=Xy98Za", "?code=%3Cscript%3E"]) {
-    const elements = new Map(); const element = id => {
-      if (!elements.has(id)) elements.set(id, { hidden: true, href: "https://play.google.com/store/apps/details?id=com.sharprise.smartbukatsu", addEventListener() {} });
-      return elements.get(id);
-    };
-    vm.runInNewContext(script, { URL, URLSearchParams, window: { location: { search } }, navigator: {},
-      document: { getElementById: element, querySelector: () => null } });
-    if (search === "?code=Ab12Cd") {
-      assert.equal(parseInvitationUrl(element("open-app").href), "Ab12Cd");
-      assert.equal(parseInstallInvitation(new URL(element("android-store").href).searchParams.get("referrer")), "Ab12Cd");
-      assert.equal(element("invite-code").textContent, "Ab12Cd");
-    } else { assert.equal(element("invite-error").hidden, false); assert.equal(element("open-app").hidden, true); }
+  const elements = new Map();
+  const events = new Map();
+  for (const [tag, id] of html.matchAll(/<[^>]+\sid="([^"]+)"[^>]*>/g)) {
+    elements.set(id, {
+      hidden: /\shidden[\s>]/.test(tag),
+      href: tag.match(/\shref="([^"]+)"/)?.[1],
+      addEventListener(event, listener) { events.set(`${id}:${event}`, listener); }
+    });
+  }
+  const redirects = [];
+  const location = { search, replace: url => redirects.push(url) };
+  const element = id => elements.get(id);
+  vm.runInNewContext(script, { URL, URLSearchParams, window: { location }, navigator,
+    document: { getElementById: element, querySelector: () => null } });
+  return { element, redirects, events };
+}
+
+test("the web participation page opens the app with the exact code and offers installation as a secondary link", { skip: !website }, async () => {
+  const copied = [];
+  const { element, redirects, events } = runInvitationPage("invite", "?code=Ab12Cd", {
+    clipboard: { writeText: async code => copied.push(code) }
+  });
+  assert.deepEqual(redirects, []);
+  assert.equal(element("android-store"), undefined);
+  assert.equal(element("join-step").hidden, false);
+  assert.equal(element("open-app").hidden, false);
+  assert.equal(parseInvitationUrl(element("open-app").href), "Ab12Cd");
+  assert.equal(element("install-link").href, "/smartbukatsu/install/?code=Ab12Cd");
+  assert.equal(element("invite-code").textContent, "Ab12Cd");
+  await events.get("copy-code:click")();
+  assert.deepEqual(copied, ["Ab12Cd"]);
+});
+
+test("the store page passes the exact code only to Google Play and accepts legacy install links", { skip: !website }, () => {
+  const legacy = runInvitationPage("invite", "?code=%41b12Cd&step=download");
+  assert.deepEqual(legacy.redirects, ["/smartbukatsu/install/?code=Ab12Cd"]);
+  assert.equal(legacy.element("open-app").hidden, true);
+
+  const { element, redirects } = runInvitationPage("install", "?code=Ab12Cd");
+  assert.deepEqual(redirects, []);
+  assert.equal(element("open-app"), undefined);
+  const androidStore = new URL(element("android-store").href);
+  assert.equal(parseInstallInvitation(androidStore.searchParams.get("referrer")), "Ab12Cd");
+  assert.equal(new URL(element("ios-store").href).search, "");
+});
+
+test("missing, malformed and duplicate codes leave store links usable and the app shortcut hidden", { skip: !website }, () => {
+  for (const search of ["", "?code=%3Cscript%3E&step=download", "?code=Ab12Cd&code=Xy98Za&step=download"]) {
+    const join = runInvitationPage("invite", search);
+    assert.deepEqual(join.redirects, []);
+    assert.equal(join.element("invite-error").hidden, false);
+    assert.equal(join.element("open-app").hidden, true);
+    assert.equal(join.element("install-link").href, "/smartbukatsu/install/");
+    const install = runInvitationPage("install", search);
+    assert.equal(new URL(install.element("android-store").href).searchParams.has("referrer"), false);
   }
 });
