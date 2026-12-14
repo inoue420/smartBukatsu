@@ -1,6 +1,6 @@
 {
   "name": "smrtbukatsu",
-  "version": "1.1.18",
+  "version": "1.1.19",
   "main": "index.js",
   "engines": {
     "node": "22.x || 24.x"
