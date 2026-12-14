@@ -193,6 +193,10 @@ test("notification entry opens the private conversation or inbox, ignores payloa
   assert.equal(calls[1][0], "OperatorGuidanceConversation"); assert.equal(calls[1][1].historyId, "legacy-history");
   await handler({ category: "operatorGuidance", target: { params: { historyId: "new-history", asOperator: true } } });
   assert.equal(calls[2][1].asOperator, true);
+  await handler({ category: "operatorGuidance", target: { params: { supportCaseId: "support-1", asOperator: true } } });
+  assert.equal(calls[3][0], "OperatorGuidanceConversation");
+  assert.equal(calls[3][1].supportCaseId, "support-1");
+  assert.equal(calls[3][1].asOperator, true);
 });
 test("Settings shares verified membership for its menu, without a new API; stale, denied, failed and Web states stay hidden", async () => {
   const source = fs.readFileSync(path.join(root, "src/screens/SettingsScreen.js"), "utf8");
@@ -228,7 +232,7 @@ test("Settings shares verified membership for its menu, without a new API; stale
   }
 });
 
-async function conversationEnvironment(os = "android", asOperator = false) {
+async function conversationEnvironment(os = "android", asOperator = false, supportCaseId = null) {
   const h = renderHarness(), reads = [], replies = [], links = [];
   let uid = "recipient", response = async () => ({ saved: true, notificationStatus: "accepted" });
   const initial = { thread: { id: "history", title: "Synthetic guide", body: "Private initial guide", createdAt: Date.now(), canReply: true, asOperator },
@@ -242,11 +246,14 @@ async function conversationEnvironment(os = "android", asOperator = false) {
     "../utils/openGuide": { openGuideUrl: async (url) => links.push(url) }, "../constants/helpLinks": { SMARTBUKATSU_GUIDE_URL: "https://sharprise.jp/smartbukatsu/guide/" },
     "../services/operatorGuidanceService": { createGuidanceRequestId: () => `synthetic_reply_${replies.length}`,
       getOperatorGuidanceConversation: async (...args) => { reads.push(args); return pageResponse(args[3], args[0]); },
+      getSupportConversation: async (...args) => { reads.push(args); return pageResponse(args[3], args[0]); },
+      replySupportConversation: async (uid, request) => { replies.push({ uid, request }); return response(); },
+      SUPPORT_CASE_STATUS_LABELS: { resolved: "対応完了" },
       replyOperatorGuidance: async (uid, request) => { replies.push({ uid, request }); return response(); } },
   };
   modules["../components/OperatorGuidanceContent"] = load("src/components/OperatorGuidanceContent.js", modules);
   const Screen = load("src/screens/OperatorGuidanceConversationScreen.js", modules).default;
-  h.mount(() => Screen({ navigation: { goBack() {} }, route: { params: { historyId: "history", asOperator } } })); await tick(); h.render();
+  h.mount(() => Screen({ navigation: { goBack() {} }, route: { params: { ...(supportCaseId ? { supportCaseId } : { historyId: "history" }), asOperator } } })); await tick(); h.render();
   const button = (label) => h.all((node) => node.type === "Button" && h.text(node).includes(label))[0];
   return { h, reads, replies, links, button, input: () => h.all((node) => node.type === "Input")[0],
     respond(fn) { response = fn; }, pageRespond(fn) { pageResponse = fn; }, updateUser(value) { uid = value; h.update(); } };
@@ -263,6 +270,24 @@ for (const os of ["android", "ios"]) test(`${os}: recipient reads the private co
   assert.match(e.h.text(e.h.render()), /返信を保存しました/); assert.equal(e.input().props.value, "");
   await e.button("操作ガイドを見る").props.onPress(); assert.equal(e.links[0], "https://sharprise.jp/smartbukatsu/guide/"); e.h.unmount();
 });
+for (const [os, asOperator] of [["android", true], ["ios", false]]) {
+  test(`${os}: a support conversation sends a scoped text reply and displays closed cases read-only`, async () => {
+    const e = await conversationEnvironment(os, asOperator, "support-case");
+    assert.equal(e.reads[0][1], "support-case");
+    assert.equal(e.button("操作ガイドを見る"), undefined);
+    e.input().props.onChangeText("Synthetic consultation reply"); e.h.render();
+    e.respond(async () => ({ saved: true }));
+    await e.button("返信を送信").props.onPress(); e.h.render();
+    assert.equal(e.replies[0].request.caseId, "support-case");
+    assert.equal(e.replies[0].request.asOperator, asOperator);
+    assert.match(e.h.text(e.h.render()), /返信を送信しました/);
+    e.pageRespond(async () => ({ thread: { title: "Synthetic resolved consultation", status: "resolved", canReply: false }, items: [] }));
+    await e.button("会話を更新").props.onPress(); e.h.render();
+    assert.equal(e.input(), undefined);
+    assert.match(e.h.text(e.h.render()), /対応完了/);
+    e.h.unmount();
+  });
+}
 test("uncertain replies keep their operation and text until explicitly checked again", async () => {
   const e = await conversationEnvironment("ios", true);
   e.input().props.onChangeText("Synthetic operator answer"); e.h.render(); e.respond(async () => { throw new Error("Synthetic lost response"); });
@@ -285,17 +310,33 @@ test("account changes discard late conversation data and private drafts; denial 
   await denied.button("会話を更新").props.onPress(); denied.h.render();
   assert.ok(!denied.h.text(denied.h.render()).includes("Private initial guide")); assert.equal(denied.input(), undefined); denied.h.unmount();
 });
-test("inbox is independently reachable and only loads another page on request", async () => {
-  const h = renderHarness(), calls = [], navigations = [];
+test("inbox refresh recovers from a failed operator access check without switching tabs", async () => {
+  const h = renderHarness(), calls = [], accessCalls = [], navigations = [];
   const modules = { react: h.react, "@react-navigation/native": { useFocusEffect: (fn) => h.react.useEffect(fn, [fn]) },
     "react-native": { ActivityIndicator: "Spinner", ScrollView: "ScrollView", StyleSheet: { create: (value) => value }, Text: "Text", TouchableOpacity: "Button", View: "View" },
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" }, "../AuthContext": { useAuth: () => ({ user: { uid: "recipient" } }) },
-    "../services/operatorGuidanceService": { listOperatorGuidanceInbox: async (uid, cursor) => { calls.push({ uid, cursor }); return { items: [{ id: cursor ? "older" : "recent", title: "Synthetic inbox guide" }], cursor: cursor ? null : "next" }; } } };
+    "../services/operatorGuidanceService": { listSupportConversations: async (uid, options) => {
+      accessCalls.push({ uid, options });
+      if (accessCalls.length === 1) throw Error("synthetic network failure");
+      return { canOperate: accessCalls.length === 2 };
+    },
+      listOperatorGuidanceInbox: async (uid, cursor) => { calls.push({ uid, cursor }); return { items: [{ id: cursor ? "older" : "recent", title: "Synthetic inbox guide" }], cursor: cursor ? null : "next" }; } } };
   const Screen = load("src/screens/OperatorGuidanceInboxScreen.js", modules).default;
   h.mount(() => Screen({ navigation: { goBack() {}, navigate: (...args) => navigations.push(args) } })); await tick(); h.render();
   assert.equal(calls.length, 1); assert.match(h.text(h.render()), /通知をOFFにしていても/);
   const button = (label) => h.all((node) => node.type === "Button" && h.text(node).includes(label))[0];
+  assert.equal(button("相談対応"), undefined);
+  assert.match(h.text(h.render()), /相談対応の権限を確認できませんでした/);
   await button("過去のご案内を20件読み込む").props.onPress(); h.render(); assert.equal(calls[1].cursor, "next");
+  assert.equal(accessCalls.length, 1);
+  await button("一覧を更新").props.onPress(); h.render();
+  assert.equal(accessCalls.length, 2);
+  assert.equal(accessCalls[1].options.accessOnly, true);
+  assert.ok(button("相談対応"));
+  assert.doesNotMatch(h.text(h.render()), /相談対応の権限を確認できませんでした/);
+  await button("一覧を更新").props.onPress(); h.render();
+  assert.equal(button("相談対応"), undefined);
+  assert.doesNotMatch(h.text(h.render()), /相談対応の権限を確認できませんでした/);
   button("Synthetic inbox guide").props.onPress(); assert.equal(navigations[0][0], "OperatorGuidanceConversation"); h.unmount();
   const source = fs.readFileSync(path.join(root, "src/screens/SettingsScreen.js"), "utf8");
   assert.ok(source.indexOf('navigation.navigate("OperatorGuidanceInbox")') < source.indexOf("{canSendGuidance && <View>"));

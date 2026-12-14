@@ -6,51 +6,60 @@ import { useAuth } from "../AuthContext";
 import { openGuideUrl } from "../utils/openGuide";
 import { SMARTBUKATSU_GUIDE_URL } from "../constants/helpLinks";
 import OperatorGuidanceContent from "../components/OperatorGuidanceContent";
-import { createGuidanceRequestId, getOperatorGuidanceConversation, replyOperatorGuidance } from "../services/operatorGuidanceService";
+import {
+  createGuidanceRequestId, getOperatorGuidanceConversation, getSupportConversation,
+  replyOperatorGuidance, replySupportConversation, SUPPORT_CASE_STATUS_LABELS,
+} from "../services/operatorGuidanceService";
 
 const date = (value) => value ? new Date(value).toLocaleString("ja-JP") : "日時不明";
 export default function OperatorGuidanceConversationScreen({ navigation, route }) {
   const { user } = useAuth(), uid = user?.uid;
-  const historyId = route.params?.historyId, asOperator = route.params?.asOperator === true;
+  const supportCaseId = route.params?.supportCaseId;
+  const historyId = route.params?.historyId;
+  const asOperator = route.params?.asOperator === true;
+  const fetchConversation = useCallback((cursor = null) => supportCaseId
+    ? getSupportConversation(uid, supportCaseId, asOperator, cursor)
+    : getOperatorGuidanceConversation(uid, historyId, asOperator, cursor), [uid, supportCaseId, historyId, asOperator]);
   const [data, setData] = useState(null), [error, setError] = useState(""), [notice, setNotice] = useState("");
   const [text, setText] = useState(""), [pending, setPending] = useState(null), [busy, setBusy] = useState(false);
   const epoch = useRef(0), locked = useRef(false);
-  const visible = data?.uid === uid && data?.historyId === historyId && data?.asOperator === asOperator;
+  const visible = data?.scope === fetchConversation;
   useFocusEffect(useCallback(() => {
     const token = ++epoch.current;
     setData(null); setError(""); setNotice(""); setText(""); setPending(null); setBusy(true);
-    getOperatorGuidanceConversation(uid, historyId, asOperator).then((page) => { if (token === epoch.current) setData({ uid, historyId, asOperator, ...page }); })
+    fetchConversation().then((page) => { if (token === epoch.current) setData({ scope: fetchConversation, ...page }); })
       .catch((e) => { if (token === epoch.current) setError(e?.message || "会話を取得できませんでした。"); })
       .finally(() => { if (token === epoch.current) setBusy(false); });
     return () => { epoch.current += 1; };
-  }, [uid, historyId, asOperator]));
+  }, [fetchConversation]));
   function failure(e) {
     setError(e?.message || "通信状態を確認してください。");
     if (String(e?.code).includes("permission-denied")) { setData(null); setText(""); setPending(null); }
+    if (supportCaseId && e?.code === "functions/failed-precondition") { setData(null); setPending(null); }
   }
   async function load(older = false) {
     if (locked.current || busy) return;
     const token = epoch.current;
     locked.current = true; setBusy(true); setError("");
     try {
-      const page = await getOperatorGuidanceConversation(uid, historyId, asOperator, older ? data.cursor : null);
-      if (token === epoch.current) setData((old) => ({ uid, historyId, asOperator, ...page,
+      const page = await fetchConversation(older ? data.cursor : null);
+      if (token === epoch.current) setData((old) => ({ scope: fetchConversation, ...page,
         items: older ? [...new Map([...page.items, ...old.items].map((item) => [item.id, item])).values()] : page.items }));
     } catch (e) { if (token === epoch.current) failure(e); }
     finally { locked.current = false; if (token === epoch.current) setBusy(false); }
   }
   async function send(request = null) {
     if (!visible || locked.current || busy || !data.thread.canReply || (!request && (pending || !text.trim()))) return;
-    const input = request || { requestId: createGuidanceRequestId(), historyId, asOperator, text: text.trim() };
+    const input = request || { requestId: createGuidanceRequestId(), ...(supportCaseId ? { caseId: supportCaseId } : { historyId }), asOperator, text: text.trim() };
     const token = epoch.current;
     locked.current = true; setBusy(true); setError(""); setNotice(""); setPending(input);
     try {
-      const result = await replyOperatorGuidance(uid, input);
+      const result = await (supportCaseId ? replySupportConversation(uid, input) : replyOperatorGuidance(uid, input));
       if (token !== epoch.current) return;
       setText(""); setPending(null);
-      setNotice(result.notificationStatus === "accepted" ? "返信を保存しました。プッシュ通知は配信受付済みです。" : "返信を保存しました。プッシュ通知の配信受付は確認できていませんが、会話には保存されています。");
-      const page = await getOperatorGuidanceConversation(uid, historyId, asOperator);
-      if (token === epoch.current) setData({ uid, historyId, asOperator, ...page });
+      setNotice(supportCaseId ? "返信を送信しました。" : result.notificationStatus === "accepted" ? "返信を保存しました。プッシュ通知は配信受付済みです。" : "返信を保存しました。プッシュ通知の配信受付は確認できていませんが、会話には保存されています。");
+      const page = await fetchConversation();
+      if (token === epoch.current) setData({ scope: fetchConversation, ...page });
     } catch (e) { if (token === epoch.current) failure(e); }
     finally { locked.current = false; if (token === epoch.current) setBusy(false); }
   }
@@ -65,12 +74,15 @@ export default function OperatorGuidanceConversationScreen({ navigation, route }
         {!!notice && <Text accessibilityRole="alert" style={styles.note}>{notice}</Text>}
         {visible && <>
           <View style={styles.card}><Text style={styles.title}>{data.thread.mode === "test" ? "【テスト】" : ""}{data.thread.title}</Text>
-            <Text style={styles.note}>{date(data.thread.createdAt)} / {data.thread.teamName}</Text><OperatorGuidanceContent body={data.thread.body} content={data.thread.content} />
-            {button("操作ガイドを見る", () => openGuideUrl(SMARTBUKATSU_GUIDE_URL).catch(() => Alert.alert("開けませんでした", "通信状態を確認してください。")))}
+            <Text style={styles.note}>{date(data.thread.createdAt)}{supportCaseId ? ` / ${SUPPORT_CASE_STATUS_LABELS[data.thread.status] || "受付済み"}` : ` / ${data.thread.teamName}`}</Text>
+            {supportCaseId ? <Text selectable style={styles.text}>{data.thread.body}</Text> : <>
+              <OperatorGuidanceContent body={data.thread.body} content={data.thread.content} />
+              {button("操作ガイドを見る", () => openGuideUrl(SMARTBUKATSU_GUIDE_URL).catch(() => Alert.alert("開けませんでした", "通信状態を確認してください。")))}
+            </>}
           </View>
           {!!data.cursor && button("過去のやり取りを30件読み込む", () => load(true), busy || Boolean(pending))}
           {data.items.map((item) => <View key={item.id} style={[styles.card, item.senderRole === "operator" && styles.operator]}>
-            <Text style={styles.title}>{item.senderRole === "operator" ? "運営" : asOperator ? "受信者" : "あなた"}</Text>
+            <Text style={styles.title}>{item.senderRole === "operator" ? "運営" : asOperator ? (supportCaseId ? "相談者" : "受信者") : "あなた"}</Text>
             <Text style={styles.note}>{date(item.createdAt)}</Text><Text selectable style={styles.text}>{item.body}</Text>
           </View>)}
           {data.thread.canReply ? <View style={styles.card}>
@@ -79,7 +91,7 @@ export default function OperatorGuidanceConversationScreen({ navigation, route }
               value={text} onChangeText={setText} editable={!busy && !pending} placeholder="返信内容を入力してください" />
             <Text style={styles.note}>{text.length}/2000文字</Text>
             {pending ? button("同じ返信の送信結果を確認", () => send(pending), busy) : button("返信を送信", () => send(), busy || !text.trim())}
-          </View> : <Text style={styles.note}>このご案内には返信できません。</Text>}
+          </View> : <Text style={styles.note}>{supportCaseId ? "この相談には返信できません。" : "このご案内には返信できません。"}</Text>}
         </>}
         {busy && <ActivityIndicator color="#0077cc" />}
       </ScrollView>

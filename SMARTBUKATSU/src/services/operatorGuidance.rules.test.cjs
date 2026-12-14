@@ -3,6 +3,8 @@ const sdk = require("firebase/firestore"), { initializeApp, deleteApp } = requir
 const fr = require("node:module").createRequire(path.join(__dirname, "../../functions/package.json"));
 const adminApp = fr("firebase-admin/app"), admin = fr("firebase-admin/firestore"), { HttpsError } = fr("firebase-functions/v2/https");
 const { createOperatorGuidanceBackend, GUIDANCE_TEMPLATE } = require("../../functions/operatorGuidanceBackend");
+const { createSupportConversationBackend } = require("../../functions/supportConversationBackend");
+const { parse } = require("@babel/parser");
 const projectId = "demo-operator-guidance", host = "127.0.0.1:8195";
 if (process.env.FIRESTORE_EMULATOR_HOST !== host || process.env.GCLOUD_PROJECT !== projectId) throw new Error("Use the dedicated demo emulator.");
 
@@ -48,6 +50,14 @@ test("operator guidance with real transactions, Rules and production notificatio
   } });
   const backend = createOperatorGuidanceBackend({ firestore: measuredDb, Timestamp: admin.Timestamp, FieldPath: admin.FieldPath, HttpsError,
     now: () => clock, deliver: async (...args) => { await beforeDeliver?.(); return exports.exports.sendOperatorGuidanceNotification(...args); } });
+  const support = createSupportConversationBackend({
+    firestore: db, Timestamp: admin.Timestamp, FieldPath: admin.FieldPath, FieldValue: admin.FieldValue, HttpsError,
+    caseCollection: "supportCases", getOperatorTeamId: () => "debug", logger: { warn() {} },
+    deliver: async (...args) => {
+      await beforeDeliver?.();
+      return exports.exports.sendOperatorGuidanceNotification(...args, { allowLegacySummary: true });
+    },
+  });
   const req = (data = {}, uid = "operator") => ({ auth: { uid }, data: { expectedUid: uid, ...data } });
   let number = 0;
   const send = (data = {}, uid = "operator") => backend.send(req({ mode: "initial", teamIds: ["a"], templateVersion: GUIDANCE_TEMPLATE.version,
@@ -519,6 +529,200 @@ test("operator guidance with real transactions, Rules and production notificatio
       const oldest = await backend.conversation(req({ historyId: id, cursor: middle.cursor }, "owner"));
       assert.equal(middle.items[0].body, "Message 6"); assert.equal(oldest.items.length, 5); assert.equal(oldest.cursor, null);
       await assert.rejects(backend.conversation(req({ historyId: id, cursor: "foreign_000000000001" }, "owner")), (e) => e.code === "invalid-argument");
+    });
+    await t.test("support accepts legacy cases, restricts both sides, and issues private replay-safe notifications", async () => {
+      await seed();
+      const caseData = { caseType: "support_request", status: "received", reporterUid: "owner",
+        teamId: "a", category: "bug_report", details: "synthetic private consultation", createdAt: admin.Timestamp.fromMillis(clock) };
+      const batch = db.batch();
+      batch.set(db.doc("supportCases/legacy"), { ...caseData, internalNotes: "internal only" });
+      batch.set(db.doc("supportCases/legacy/evidence/private"), { data: "evidence only" });
+      batch.set(db.doc("supportCases/report"), { ...caseData, caseType: "safety_report" });
+      batch.set(db.doc("supportCases/resolved"), { ...caseData, status: "resolved" });
+      for (const role of ["owner", "admin", "staff", "member"]) {
+        batch.set(db.doc(`teams/debug/members/debug-${role}`), { role });
+        batch.set(db.doc(`users/debug-${role}/notificationPreferences/default`), { masterEnabled: true });
+        batch.set(db.doc(`users/debug-${role}/pushTokens/device`), { token: `ExpoPushToken[synthetic-${role}-debug]` });
+      }
+      batch.set(db.doc("teams/a/members/outsider"), { role: "admin" });
+      batch.set(db.doc("invites/AWUH95"), { teamId: "a" });
+      await batch.commit();
+
+      const staff = (data = {}) => req({ asOperator: true, ...data }, "debug-staff");
+      const owner = (data = {}) => req(data, "owner");
+      assert.deepEqual((await support.list(staff())).items.map((item) => item.id), ["legacy"]);
+      assert.deepEqual((await support.list(owner())).items.map((item) => item.id), ["resolved", "legacy"]);
+      assert.equal(requests.length, 0, "listing old cases does not send push");
+      assert.equal((await support.list(req({ accessOnly: true }, "debug-member"))).canOperate, false);
+      await denied(support.list(req({ asOperator: true }, "outsider")));
+      await denied(support.conversation(req({ caseId: "legacy", asOperator: true }, "debug-member")));
+      await denied(support.conversation(req({ caseId: "legacy" }, "outsider")));
+      await denied(support.conversation(staff({ caseId: "report" })));
+      const plain = await support.conversation(owner({ caseId: "legacy" }));
+      assert.equal(plain.thread.canReply, true);
+      assert.equal(plain.thread.internalNotes, undefined);
+      assert.equal(plain.thread.reporterUid, undefined);
+      assert.equal((await support.conversation(owner({ caseId: "resolved" }))).thread.canReply, false);
+      await assert.rejects(support.reply(owner({ caseId: "resolved", requestId: "synthetic_closed_reply", text: "closed" })),
+        (error) => error.code === "failed-precondition");
+
+      const create = () => support.createCase(caseData, "synthetic_support_submit");
+      const [caseId, replayId] = await Promise.all([create(), create()]);
+      assert.equal(caseId, replayId);
+      await assert.rejects(support.createCase({ ...caseData, details: "changed" }, "synthetic_support_submit"),
+        (error) => error.code === "invalid-argument");
+      await Promise.all([support.notify(caseId), support.notify(caseId)]);
+      assert.deepEqual(requests.flat().map((message) => message.to).sort(),
+        ["admin", "owner", "staff"].map((role) => `ExpoPushToken[synthetic-${role}-debug]`));
+      assert.ok(requests.flat().every((message) => message.title === "新しい相談が届きました" &&
+        JSON.parse(message.data.targetParams).supportCaseId === caseId &&
+        JSON.parse(message.data.targetParams).asOperator === true &&
+        !JSON.stringify(message).includes(caseData.details)));
+
+      const answer = staff({ caseId: "legacy", requestId: "synthetic_support_first_reply", text: "synthetic private answer" });
+      const replies = await Promise.all([support.reply(answer), support.reply(answer)]);
+      assert.equal(replies[0].messageId, replies[1].messageId);
+      assert.equal((await db.collection("supportCases/legacy/conversationMessages").get()).size, 1);
+      const notifyReply = () => support.notify("legacy", replies[0].messageId);
+      await Promise.all([notifyReply(), notifyReply()]);
+      assert.equal(requests.flat().length, 4);
+      assert.equal(requests.at(-1)[0].to, "ExpoPushToken[synthetic-owner]");
+      assert.equal(requests.at(-1)[0].title, "運営からの連絡");
+      assert.equal(JSON.parse(requests.at(-1)[0].data.targetParams).asOperator, false);
+
+      await db.doc("users/debug-staff/notificationPreferences/default").set({ masterEnabled: false });
+      const next = await support.reply(owner({ caseId: "legacy", requestId: "synthetic_support_follow_up", text: "follow-up" }));
+      await support.notify("legacy", next.messageId);
+      assert.equal(requests.flat().length, 6);
+      assert.ok(requests.flat().slice(4).every((message) => message.title === "相談への返信が届きました"));
+      assert.deepEqual((await support.conversation(staff({ caseId: "legacy" }))).items.map((item) => item.body),
+        ["synthetic private answer", "follow-up"]);
+
+      await db.doc("teams/debug/members/debug-staff").update({ role: "member" });
+      await denied(support.conversation(staff({ caseId: "legacy" })));
+      await denied(support.reply(answer));
+      await db.doc("supportCases/legacy").update({ reporterAccountDeleted: true });
+      assert.equal((await support.conversation(req({ caseId: "legacy", asOperator: true }, "debug-admin"))).thread.canReply, false);
+      await support.notify("legacy", next.messageId);
+      assert.equal(requests.flat().length, 6);
+
+      const reporterClient = client("owner"), staffClient = client("debug-admin");
+      for (const value of [reporterClient, staffClient]) {
+        await denied(sdk.getDoc(sdk.doc(value, "supportCases/legacy")));
+        await denied(sdk.getDoc(sdk.doc(value, `supportCases/legacy/conversationMessages/${next.messageId}`)));
+        await denied(sdk.setDoc(sdk.doc(value, "supportCases/legacy/conversationMessages/forged"), { body: "forged" }));
+      }
+      await db.recursiveDelete(db.doc("supportCases/legacy"));
+      assert.equal((await db.collection("supportCases/legacy/conversationMessages").get()).empty, true);
+    });
+    await t.test("account deletion closes the consultation write gate before scanning cases, including on retry", async () => {
+      await seed();
+      await db.doc("teams/debug/members/operator").update({ role: "staff" });
+      const data = { caseType: "support_request", reporterUid: "owner", teamId: "a", status: "received",
+        category: "bug_report", details: "synthetic bug", createdAt: admin.Timestamp.fromMillis(clock) };
+      const bug = await support.createCase(data);
+      const safety = await support.createCase({ ...data, category: "safety_consultation" });
+      await support.reply(req({ caseId: bug, requestId: "synthetic_early_reply", text: "before deletion" }, "owner"));
+      let afterScan;
+      const firestore = {
+        collection(name) {
+          return { where: (...args) => ({ get: async () => {
+            const result = await db.collection(name).where(...args).get();
+            await afterScan?.();
+            return result;
+          } }) };
+        },
+        recursiveDelete: db.recursiveDelete.bind(db),
+        bulkWriter: db.bulkWriter.bind(db),
+      };
+      const source = fs.readFileSync(path.join(__dirname, "../../functions/index.js"), "utf8");
+      const declarations = parse(source).program.body.filter((node) =>
+        node.declarations?.some(({ id }) => id.name === "deleteNonSafetySupportCasesForAccount") ||
+        node.expression?.left?.object?.name === "exports" && node.expression.left.property.name === "deleteUserAccount");
+      assert.equal(declarations.length, 2);
+      let cleanupShouldFail = true;
+      const stubs = {
+        firestore, HttpsError, supportConversations: support,
+        onCall: (_options, handler) => handler, SUPPORT_CASE_COLLECTION: "supportCases",
+        appleRevocationSettings: {}, androidAppleSettings: {},
+        assertRecentAuthentication() {}, assertAccountDeletionEligible() {},
+        getAccountDeletionContext: async () => ({ userRef: db.doc("users/owner"), teamEntries: [] }),
+        getAuth: () => ({ getUser: async () => ({ providerData: [] }), deleteUser: async () => {} }),
+        removeAccountFromBlockLists() {
+          if (cleanupShouldFail) throw Error("synthetic partial failure");
+          return 0;
+        },
+        removeNotificationPushTokenRegistrations() {}, operatorGuidance: { anonymizeAccount() {} }, logger: { error() {} },
+      };
+      const deleteAccount = new Function(...Object.keys(stubs), `const exports = {};
+        ${declarations.map(({ start, end }) => source.slice(start, end)).join("\n")}
+        return exports.deleteUserAccount;`)(...Object.values(stubs));
+
+      let scanned, proceed;
+      const scanStarted = new Promise((resolve) => { scanned = resolve; });
+      const resume = new Promise((resolve) => { proceed = resolve; });
+      afterScan = async () => { scanned(); await resume; };
+      const deleting = deleteAccount(req({}, "owner"));
+      // Attach a handler before letting the deliberately failing cleanup run.
+      const failedDeletion = assert.rejects(deleting, (error) => error.code === "internal");
+      const blocked = (promise) => assert.rejects(promise, (error) => error.code === "failed-precondition");
+      try {
+        await Promise.race([scanStarted, deleting]);
+        assert.equal((await db.doc("teams/a/members/owner").get()).exists, true);
+        await blocked(support.createCase(data, "synthetic_late_report"));
+        await blocked(support.reply(req({ caseId: safety, requestId: "synthetic_late_owner_reply", text: "owner reply" }, "owner")));
+        await blocked(support.reply(req({ caseId: safety, asOperator: true, requestId: "synthetic_late_staff_reply", text: "staff reply" })));
+        await support.notify(safety);
+        assert.equal(requests.length, 0);
+      } finally {
+        proceed();
+      }
+      await failedDeletion;
+      assert.equal((await db.doc(`supportCases/${bug}`).get()).exists, false);
+      assert.equal((await db.collection(`supportCases/${bug}/conversationMessages`).get()).empty, true);
+      assert.equal((await db.doc(`supportCases/${safety}`).get()).data().reporterAccountDeleted, true);
+      const [marker] = (await db.collection("supportAccountDeletions").get()).docs;
+      assert.equal(marker.data().expiresAt, undefined);
+      const reporter = client("owner");
+      await denied(sdk.getDoc(sdk.doc(reporter, marker.ref.path)));
+      await denied(sdk.setDoc(sdk.doc(reporter, marker.ref.path), { forged: true }));
+      await denied(sdk.deleteDoc(sdk.doc(reporter, marker.ref.path)));
+      await blocked(support.createCase(data));
+
+      cleanupShouldFail = false;
+      afterScan = null;
+      const retried = await deleteAccount(req({}, "owner"));
+      assert.equal(retried.deleted, true);
+      assert.ok((await marker.ref.get()).data().expiresAt.toMillis() >= Date.now() + 60 * 60 * 1000);
+      await blocked(support.createCase(data));
+      assert.deepEqual((await db.collection("supportCases").get()).docs.map((item) => item.id), [safety]);
+    });
+    await t.test("support notification retries a membership batch before selection and during delivery, then rechecks recipients", async () => {
+      await seed();
+      const caseId = await support.createCase({ caseType: "support_request", reporterUid: "owner", teamId: "a",
+        status: "received", category: "bug_report", details: "synthetic case", createdAt: admin.Timestamp.fromMillis(clock) });
+      const team = db.doc("teams/debug");
+      const member = team.collection("members").doc("operator");
+      const canReceive = { role: "staff" };
+
+      await team.update({ membershipBatchPending: true });
+      await assert.rejects(support.notify(caseId), /membership update is in progress/);
+      assert.equal(requests.length, 0, "retry even when no eligible role is currently visible");
+      await team.update({ membershipBatchPending: false });
+      await member.update(canReceive);
+      const reply = await support.reply(req({ caseId, requestId: "synthetic_followup_before_batch", text: "follow-up" }, "owner"));
+      beforeDeliver = async () => { beforeDeliver = null; await team.update({ membershipBatchPending: true }); };
+      await assert.rejects(support.notify(caseId, reply.messageId), /Support notification could not be stored/);
+      assert.equal((await db.collection("users/operator/notifications").get()).size, 0);
+
+      await team.update({ membershipBatchPending: false });
+      await support.notify(caseId, reply.messageId);
+      await support.notify(caseId, reply.messageId);
+      assert.equal(requests.flat().length, 1);
+      assert.equal((await db.collection("users/operator/notifications").get()).size, 1);
+      await member.update({ role: "member" });
+      await support.notify(caseId);
+      assert.equal(requests.flat().length, 1);
     });
     await t.test("read/dismiss are separate from delivery outcome and account deletion removes private replies and anonymizes history", async () => {
       await seed(); const result = (await send()).results[0];

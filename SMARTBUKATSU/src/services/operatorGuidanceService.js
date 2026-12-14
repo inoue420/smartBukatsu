@@ -29,6 +29,10 @@ export const getOperatorGuidanceUsage = (uid, teamId) => call("getOperatorGuidan
 export const listOperatorGuidanceInbox = (uid, cursor = null) => call("listOperatorGuidanceInbox", uid, { cursor });
 export const getOperatorGuidanceConversation = (uid, historyId, asOperator = false, cursor = null) => call("getOperatorGuidanceConversation", uid, { historyId, asOperator, cursor });
 export const replyOperatorGuidance = (uid, request) => call("replyOperatorGuidance", uid, request);
+export const listSupportConversations = (uid, options = {}) => call("listSupportConversations", uid, options);
+export const getSupportConversation = (uid, caseId, asOperator, cursor = null) => call("getSupportConversation", uid, { caseId, asOperator, cursor });
+export const replySupportConversation = (uid, request) => call("replySupportConversation", uid, request);
+export const SUPPORT_CASE_STATUS_LABELS = { received: "受付済み", reviewing: "確認中", resolved: "対応完了" };
 export const sendOperatorGuidance = (uid, request) => call("sendOperatorGuidance", uid, request);
 export const createGuidanceRequestId = () => doc(collection(db, "operatorGuidanceRequests")).id;
 export function guidanceDraft(template) {
@@ -43,6 +47,9 @@ export function guidanceDraftMessage(content) {
 }
 export function guidanceConversationTarget(notification = {}) {
   const params = notification.target?.params || {};
+  if (typeof params.supportCaseId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(params.supportCaseId)) {
+    return { screen: "OperatorGuidanceConversation", params: { supportCaseId: params.supportCaseId, asOperator: params.asOperator === true } };
+  }
   const legacyId = typeof notification.id === "string" && notification.id.startsWith("guidance_") && !notification.id.startsWith("guidance_reply_") ? notification.id.slice(9) : "";
   const historyId = params.historyId || notification.source?.historyId || legacyId;
   return typeof historyId === "string" && historyId.length > 0 && historyId.length <= 128 && !historyId.includes("/")
