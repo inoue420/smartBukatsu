@@ -2,6 +2,7 @@ const { onCall, onRequest, HttpsError } = require("firebase-functions/v2/https")
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { onObjectFinalized } = require("firebase-functions/v2/storage");
 const {
+  onDocumentCreated,
   onDocumentUpdated,
   onDocumentWritten,
 } = require("firebase-functions/v2/firestore");
@@ -195,6 +196,33 @@ const PROFILE_NAME_IDENTITY_FIELDS = new Set(["uid", "userUid"]);
 const NAME_ARRAY_FIELDS = new Set(["readBy", "allowedMembers"]);
 const NAME_SCALAR_FIELDS = new Set(["assignedStaff"]);
 const SUPPORT_CASE_COLLECTION = "supportCases";
+const { createSupportConversationBackend, SUPPORT_MESSAGE_COLLECTION } = require("./supportConversationBackend");
+const supportOperatorTeamId = defineString("SUPPORT_OPERATOR_TEAM_ID", {
+  default: "",
+  description: "Firestore team ID for the SharpRise support operators",
+});
+const supportConversations = createSupportConversationBackend({
+  firestore, FieldValue, Timestamp, FieldPath, HttpsError, logger,
+  caseCollection: SUPPORT_CASE_COLLECTION,
+  getOperatorTeamId: () => supportOperatorTeamId.value(),
+  deliver: (...args) => require("./notifications").sendOperatorGuidanceNotification(...args, { allowLegacySummary: true }),
+});
+for (const [name, handler] of Object.entries({
+  listSupportConversations: supportConversations.list,
+  getSupportConversation: supportConversations.conversation,
+  replySupportConversation: supportConversations.reply,
+})) {
+  exports[name] = onCall({ region: "asia-northeast1", maxInstances: 2 }, handler);
+}
+const supportNotificationOptions = { region: "asia-northeast1", retry: true, maxInstances: 2, timeoutSeconds: 120 };
+exports.notifySupportReceived = onDocumentCreated({
+  ...supportNotificationOptions, document: `${SUPPORT_CASE_COLLECTION}/{caseId}`,
+}, (event) => {
+  if (event.data?.data()?.caseType === "support_request") return supportConversations.notify(event.params.caseId);
+});
+exports.notifySupportReply = onDocumentCreated({
+  ...supportNotificationOptions, document: `${SUPPORT_CASE_COLLECTION}/{caseId}/${SUPPORT_MESSAGE_COLLECTION}/{messageId}`,
+}, (event) => supportConversations.notify(event.params.caseId, event.params.messageId));
 const SUPPORT_CASE_RETENTION_MS = 365 * 24 * 60 * 60 * 1000;
 const ACTIVE_SUPPORT_CASE_STATUSES = new Set(["received", "reviewing"]);
 const SAFETY_REPORT_REASONS = new Set([
@@ -515,6 +543,11 @@ const deleteNonSafetySupportCasesForAccount = async (uid) => {
     const isSafetyCase =
       caseData.caseType === "safety_report" ||
       caseData.category === "safety_consultation";
+    if (caseData.caseType === "support_request") {
+      // Stop new replies before recursive deletion, or while retaining a safety consultation.
+      try { await caseSnapshot.ref.update({ reporterAccountDeleted: true }); }
+      catch (error) { if (error.code !== 5 && error.code !== "not-found") throw error; }
+    }
     if (isSafetyCase) continue;
     await firestore.recursiveDelete(caseSnapshot.ref);
     deletedCaseCount += 1;
@@ -1056,6 +1089,9 @@ exports.submitSupportRequest = onCall(
     }
 
     const input = request.data || {};
+    if (input.expectedUid !== undefined && input.expectedUid !== reporterUid) {
+      throw new HttpsError("failed-precondition", "ログイン状態が変わりました。");
+    }
     const category = normalizeCaseText(input.category, 100);
     const details = normalizeCaseText(input.details, 2000);
     if (!SUPPORT_REQUEST_CATEGORIES.has(category) || !details) {
@@ -1067,23 +1103,21 @@ exports.submitSupportRequest = onCall(
       reporterUid,
     );
     const now = Timestamp.now();
-    const caseId = await createSupportCaseWithEvidence({
-      caseData: {
-        caseType: "support_request",
-        category,
-        details,
-        teamId,
-        reporterUid,
-        reporterDisplayName: normalizeCaseText(memberData.name, 200),
-        status: "received",
-        createdAt: now,
-        statusUpdatedAt: now,
-        resolvedAt: null,
-        deleteAfter: null,
-        legalHold: false,
-        source: "app_settings",
-      },
-    });
+    const caseId = await supportConversations.createCase({
+      caseType: "support_request",
+      category,
+      details,
+      teamId,
+      reporterUid,
+      reporterDisplayName: normalizeCaseText(memberData.name, 200),
+      status: "received",
+      createdAt: now,
+      statusUpdatedAt: now,
+      resolvedAt: null,
+      deleteAfter: null,
+      legalHold: false,
+      source: "app_settings",
+    }, input.requestId);
 
     logger.info("Support request received.", { caseId, teamId, category });
     return { accepted: true, caseId };
@@ -1911,6 +1945,7 @@ exports.deleteUserAccount = onCall(
     let removedBlockReferenceCount = 0;
 
     try {
+      await supportConversations.beginAccountDeletion(uid);
       deletedSupportCaseCount =
         await deleteNonSafetySupportCasesForAccount(uid);
       removedBlockReferenceCount = await removeAccountFromBlockLists(uid);
@@ -1947,6 +1982,12 @@ exports.deleteUserAccount = onCall(
       await firestore.recursiveDelete(context.userRef);
 
       await getAuth().deleteUser(uid);
+      try {
+        await supportConversations.completeAccountDeletion(uid);
+      } catch (error) {
+        // Authentication deletion already succeeded. Leave the marker blocking stale requests.
+        logger.error("Could not schedule support account deletion marker expiry.", { code: String(error?.code || "unknown") });
+      }
 
       return {
         deleted: true,

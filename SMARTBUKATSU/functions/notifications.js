@@ -364,7 +364,7 @@ const ensureNotificationSummary = onCall(
   },
 );
 
-async function createNotificationForUser(uid, payload, { validate, report = false } = {}) {
+async function createNotificationForUser(uid, payload, { validate, report = false, allowLegacySummary = false } = {}) {
   if (payload.category === "scheduleReminder") return [];
   const notificationId = safeDocumentId(payload.id);
   const userRef = firestore.collection("users").doc(uid);
@@ -390,7 +390,7 @@ async function createNotificationForUser(uid, payload, { validate, report = fals
   };
 
   const transactionResult = await firestore.runTransaction(async (transaction) => {
-    if (validate) await validate(transaction);
+    if (validate && await validate(transaction) === false) return { created: false, unreadTotal: 0 };
     if (payload.category === NOTIFICATION_CATEGORIES.DIARY_REPLY) {
       const teamSnapshot = await transaction.get(firestore.collection("teams").doc(payload.teamId));
       if (!dailyReportCommentEventAllowed(teamSnapshot.data(), payload.sourceEventTime)) {
@@ -422,7 +422,7 @@ async function createNotificationForUser(uid, payload, { validate, report = fals
     if (existingSnapshot.exists) return { created: false, unreadTotal: 0 };
 
     const summarySnapshot = await transaction.get(summaryRef);
-    const summaryData = await readNotificationSummary(transaction, userRef, summarySnapshot, report ? 250 : 0);
+    const summaryData = await readNotificationSummary(transaction, userRef, summarySnapshot, report && !allowLegacySummary ? 250 : 0);
     const preferencesSnapshot = await transaction.get(preferencesRef);
     const preferences = preferencesSnapshot.data() || {};
     const nextSummary = adjustUnreadSummary(summaryData, notification, 1);
@@ -452,9 +452,9 @@ async function createNotificationForUser(uid, payload, { validate, report = fals
 }
 
 // Internal transport adapter; excluded from the exported Cloud Functions.
-async function sendOperatorGuidanceNotification(uid, payload, validate) {
+async function sendOperatorGuidanceNotification(uid, payload, validate, { allowLegacySummary = false } = {}) {
   let prepared;
-  try { prepared = await createNotificationForUser(uid, payload, { validate, report: true }); }
+  try { prepared = await createNotificationForUser(uid, payload, { validate, report: true, allowLegacySummary }); }
   catch (error) {
     if (error.details?.reason === "guidance-summary-not-ready") return { status: "unavailable", reason: "summary_not_ready", notificationSaved: false };
     throw error;

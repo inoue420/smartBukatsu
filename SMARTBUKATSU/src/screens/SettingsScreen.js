@@ -79,6 +79,7 @@ import { SMARTBUKATSU_GUIDE_URL } from "../constants/helpLinks";
 import { openGuideUrl } from "../utils/openGuide";
 import { invitationMessage, normalizeInviteCode } from "../utils/teamInvitation";
 import { openAppReviewStore } from "../services/appReviewService";
+import { createGuidanceRequestId } from "../services/operatorGuidanceService";
 import GuideHelpLink from "../components/GuideHelpLink";
 import {
   SMARTBUKATSU_PRIVACY_URL,
@@ -646,6 +647,8 @@ const SettingsScreen = ({
   const [supportCategory, setSupportCategory] = useState("");
   const [supportDetails, setSupportDetails] = useState("");
   const [isSubmittingSupport, setIsSubmittingSupport] = useState(false);
+  const supportSubmission = useRef(null);
+  const supportSendLocked = useRef(false);
 
   const isTeamCreator =
     !!currentUserUid && !!teamCreatedBy && currentUserUid === teamCreatedBy;
@@ -1562,43 +1565,53 @@ const SettingsScreen = ({
   };
 
   const closeSupportModal = () => {
-    if (isSubmittingSupport) return;
+    if (supportSendLocked.current) return;
+    supportSubmission.current = null;
     setIsSupportModalVisible(false);
     setSupportCategory("");
     setSupportDetails("");
   };
 
   const handleSubmitSupportRequest = async () => {
+    if (supportSendLocked.current) return;
     if (!supportCategory || !supportDetails.trim()) {
       Alert.alert("入力確認", "相談種別と内容を入力してください。");
       return;
     }
-    if (!activeTeamId) {
+    if (!activeTeamId || !user?.uid) {
       Alert.alert("送信できません", "所属チームを確認してください。");
       return;
     }
 
+    const request = { expectedUid: user.uid, teamId: activeTeamId, category: supportCategory, details: supportDetails.trim() };
+    const previous = supportSubmission.current;
+    const requestId = previous && Object.keys(request).every((key) => request[key] === previous[key])
+      ? previous.requestId : createGuidanceRequestId();
+    supportSubmission.current = { ...request, requestId };
+    supportSendLocked.current = true;
     setIsSubmittingSupport(true);
     try {
-      await submitSupportRequest({
-        teamId: activeTeamId,
-        category: supportCategory,
-        details: supportDetails.trim(),
-      });
+      await submitSupportRequest(supportSubmission.current);
+      supportSubmission.current = null;
       setIsSupportModalVisible(false);
       setSupportCategory("");
       setSupportDetails("");
       Alert.alert(
         "相談を受け付けました",
         "運営が内容を確認します。緊急の危険がある場合は、保護者・所属団体責任者・警察等の適切な窓口にも連絡してください。",
+        [
+          { text: "閉じる", style: "cancel" },
+          { text: "自分の相談を見る", onPress: () => navigation.navigate("OperatorGuidanceInbox", { mode: "mine" }) },
+        ],
       );
     } catch (error) {
-      console.log("相談送信エラー:", error);
+      console.log("相談送信エラー:", error?.code);
       Alert.alert(
         "送信できませんでした",
         error?.message || "通信状態を確認し、時間をおいて再度お試しください。",
       );
     } finally {
+      supportSendLocked.current = false;
       setIsSubmittingSupport(false);
     }
   };

@@ -1,5 +1,7 @@
 {
   "indexes": [
+    { "collectionGroup": "supportCases", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "caseType", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "createdAt", "order": "DESCENDING" }] },
+    { "collectionGroup": "supportCases", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "caseType", "order": "ASCENDING" }, { "fieldPath": "reporterUid", "order": "ASCENDING" }, { "fieldPath": "createdAt", "order": "DESCENDING" }] },
     {"collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{"fieldPath": "role", "order": "ASCENDING"}, {"fieldPath": "graduationFiscalYear", "order": "ASCENDING"}, {"fieldPath": "name", "order": "ASCENDING"}]},
     { "collectionGroup": "workspacePosts", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "visibleToUids", "arrayConfig": "CONTAINS" }, { "fieldPath": "channel", "order": "ASCENDING" }, { "fieldPath": "createdAt", "order": "DESCENDING" }] },
     { "collectionGroup": "workspacePosts", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "visibleToUids", "arrayConfig": "CONTAINS" }, { "fieldPath": "channel", "order": "ASCENDING" }, { "fieldPath": "isPinned", "order": "ASCENDING" }, { "fieldPath": "createdAt", "order": "DESCENDING" }] },
@@ -193,6 +195,12 @@
     }
   ],
   "fieldOverrides": [
+    {
+      "collectionGroup": "supportAccountDeletions",
+      "fieldPath": "expiresAt",
+      "ttl": true,
+      "indexes": []
+    },
     {
       "collectionGroup": "androidAppleSignInHandoffs",
       "fieldPath": "expiresAt",

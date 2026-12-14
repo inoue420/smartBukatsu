@@ -41,7 +41,7 @@ export const NOTIFICATION_CATEGORIES = {
   },
   operatorGuidance: {
     label: "運営からのご案内",
-    description: "運営からのご案内とやり取りの返信",
+    description: "運営からのご案内、相談の受付と返信",
     icon: "📖",
   },
 };
