@@ -1,4 +1,5 @@
 const INVITE_PAGE = "https://sharprise.jp/smartbukatsu/invite/";
+const INSTALL_PAGE = "https://sharprise.jp/smartbukatsu/install/";
 const PENDING_KEY = "@smartbukatsu/pending-invitation/v1";
 const REFERRER_KEY = "@smartbukatsu/install-invitation-checked/v1";
 
@@ -36,11 +37,13 @@ function invitationMessage(teamName, input) {
   const code = normalizeInviteCode(input);
   if (!code) throw new Error("招待コードを読み込んでからお試しください。");
   const name = String(teamName || "チーム").replace(/[\r\n]/g, " ").trim();
-  const link = `${INVITE_PAGE}?code=${code}`;
+  const installLink = `${INSTALL_PAGE}?code=${code}`;
+  const joinLink = `${INVITE_PAGE}?code=${code}`;
   return `${name}から、SMARTBUKATSUへの招待です。\n\n` +
-    `① アプリをインストール\n${link}&step=download\n\n` +
-    `② インストール後、このメッセージに戻って参加リンクを押してください\n${link}\n` +
-    "招待コードが自動入力されます。\nすでにアプリをお使いの方は②から進めます。\n\n" +
+    "すでにアプリをお使いの方は②から進めます。\n\n" +
+    `① アプリをインストール\n${installLink}\nインストール後は、このメッセージに戻って②を押してください。\n\n` +
+    `② チームに参加する\n${joinLink}\n` +
+    "ブラウザで開いた場合は「アプリを開いて参加する」を押してください。アプリが開くと招待コードが自動入力されます。\n\n" +
     "初めての方は、Google・Apple・メールのいずれかで登録できます。表示名と利用条件を確認してください。メール確認を求められた場合は、確認メールのリンクを開いてアプリに戻ってください。\n\n" +
     `自動入力されない場合の招待コード：${code}\n` +
     "リンクで開けない場合はアプリを最新版に更新してください。LINE内で開けない場合は、メニューから外部ブラウザで開いてください。";
