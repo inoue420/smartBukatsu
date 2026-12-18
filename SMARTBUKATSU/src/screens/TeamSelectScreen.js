@@ -431,6 +431,38 @@ const TeamSelectScreen = ({ navigation }) => {
             </View>
           ))}
 
+          {!pendingInvitation && <View style={styles.section}>
+            <Text style={styles.sectionTitle}>監督としてチームを作成</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="チーム名"
+              value={teamName}
+              onChangeText={setTeamName}
+              editable={canCreateTeam && !teamActionsBusy}
+            />
+            <Text style={styles.fieldLabel}>スポーツ分類</Text>
+            <View style={styles.choiceWrap}>
+              {SPORT_CATEGORIES.map((category) => (
+                <TouchableOpacity key={category.id} style={[styles.choiceBtn, sportCategory === category.id && styles.choiceBtnActive]} onPress={() => { setSportCategory(category.id); setSportName(""); setCustomSportName(""); }} disabled={!canCreateTeam || teamActionsBusy}>
+                  <Text style={[styles.choiceText, sportCategory === category.id && styles.choiceTextActive]}>{category.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            {sportCategory && <><Text style={styles.fieldLabel}>競技</Text><View style={styles.choiceWrap}>{getSportsForCategory(sportCategory).map((sport) => <TouchableOpacity key={sport} style={[styles.choiceBtn, sportName === sport && styles.choiceBtnActive]} onPress={() => { setSportName(sport); setCustomSportName(""); }} disabled={!canCreateTeam || teamActionsBusy}><Text style={[styles.choiceText, sportName === sport && styles.choiceTextActive]}>{sport}</Text></TouchableOpacity>)}</View></>}
+            {CUSTOM_SPORT_OPTIONS.has(sportName) && <TextInput style={styles.input} placeholder="競技名を入力" value={customSportName} onChangeText={setCustomSportName} editable={canCreateTeam && !teamActionsBusy} />}
+            <TouchableOpacity
+              style={[styles.secondaryBtn, (!canCreateTeam || teamActionsBusy) && styles.btnDisabled]}
+              onPress={handleCreateTeam}
+              disabled={!canCreateTeam || teamActionsBusy}
+            >
+              {isCreating ? (
+                <ActivityIndicator color="#fff" />
+              ) : (
+                <Text style={styles.primaryBtnText}>作成する</Text>
+              )}
+            </TouchableOpacity>
+          </View>}
+
           <View style={styles.section}>
             <Text style={styles.sectionTitle}>招待コードで参加</Text>
             {pendingInvitation && (
@@ -466,38 +498,6 @@ const TeamSelectScreen = ({ navigation }) => {
               )}
             </TouchableOpacity>
           </View>
-
-          {!pendingInvitation && <View style={styles.section}>
-            <Text style={styles.sectionTitle}>監督として新規作成</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="チーム名"
-              value={teamName}
-              onChangeText={setTeamName}
-              editable={canCreateTeam && !teamActionsBusy}
-            />
-            <Text style={styles.fieldLabel}>スポーツ分類</Text>
-            <View style={styles.choiceWrap}>
-              {SPORT_CATEGORIES.map((category) => (
-                <TouchableOpacity key={category.id} style={[styles.choiceBtn, sportCategory === category.id && styles.choiceBtnActive]} onPress={() => { setSportCategory(category.id); setSportName(""); setCustomSportName(""); }} disabled={!canCreateTeam || teamActionsBusy}>
-                  <Text style={[styles.choiceText, sportCategory === category.id && styles.choiceTextActive]}>{category.label}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-            {sportCategory && <><Text style={styles.fieldLabel}>競技</Text><View style={styles.choiceWrap}>{getSportsForCategory(sportCategory).map((sport) => <TouchableOpacity key={sport} style={[styles.choiceBtn, sportName === sport && styles.choiceBtnActive]} onPress={() => { setSportName(sport); setCustomSportName(""); }} disabled={!canCreateTeam || teamActionsBusy}><Text style={[styles.choiceText, sportName === sport && styles.choiceTextActive]}>{sport}</Text></TouchableOpacity>)}</View></>}
-            {CUSTOM_SPORT_OPTIONS.has(sportName) && <TextInput style={styles.input} placeholder="競技名を入力" value={customSportName} onChangeText={setCustomSportName} editable={canCreateTeam && !teamActionsBusy} />}
-            <TouchableOpacity
-              style={[styles.secondaryBtn, (!canCreateTeam || teamActionsBusy) && styles.btnDisabled]}
-              onPress={handleCreateTeam}
-              disabled={!canCreateTeam || teamActionsBusy}
-            >
-              {isCreating ? (
-                <ActivityIndicator color="#fff" />
-              ) : (
-                <Text style={styles.primaryBtnText}>作成する</Text>
-              )}
-            </TouchableOpacity>
-          </View>}
 
           <View style={styles.accountDeleteContainer}>
             <Text style={styles.accountDeleteTitle}>アカウントの削除</Text>
