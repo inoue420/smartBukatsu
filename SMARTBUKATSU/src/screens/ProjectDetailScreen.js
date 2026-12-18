@@ -157,6 +157,11 @@ const ProjectDetailScreen = ({
   const compactTags = getCompactTagLayout(tagSize, { landscape: isLandscape });
 
   const [isSideUiVisible, setIsSideUiVisible] = useState(false);
+  const [playerSize, setPlayerSize] = useState({ width: 0, height: 0 });
+  const fullscreenVideoWidth = Math.min(playerSize.width, playerSize.height * 16 / 9);
+  const fullscreenVideoHeight = Math.min(playerSize.height, playerSize.width * 9 / 16);
+  // The WebView and its native container must use the same frame as the iframe.
+  const fullscreenWebViewFrame = { flex: 0, width: fullscreenVideoWidth, height: fullscreenVideoHeight };
   const [toastMessage, setToastMessage] = useState(null);
   const toastTimeoutRef = useRef(null);
 
@@ -704,20 +709,39 @@ const ProjectDetailScreen = ({
 
   const renderVideoPlayer = () => (
     <View
+      testID="video-player-area"
       style={[styles.videoPlayerArea, isLandscape && styles.fsVideoPlayerArea]}
+      onLayout={({ nativeEvent: { layout } }) => {
+        const { width: playerWidth, height: playerHeight } = layout;
+        if (playerWidth > 0 && playerHeight > 0) {
+          setPlayerSize((previous) => previous.width === playerWidth && previous.height === playerHeight
+            ? previous : { width: playerWidth, height: playerHeight });
+        }
+      }}
     >
       {youtubeVideoId ? (
         <View
           style={[
-            styles.youtubeContainer,
-            isLandscape && styles.fsYoutubeContainer,
+            isLandscape ? styles.fsYoutubeContainer : styles.youtubeContainer,
             { pointerEvents: "auto" },
           ]}
         >
           <YoutubePlayer
             key={playerIdentity}
             ref={youtubeRef}
-            height={isLandscape ? Math.min(width, height) : 220}
+            height={isLandscape ? fullscreenVideoHeight : 220}
+            width={isLandscape ? fullscreenVideoWidth : undefined}
+            viewContainerStyle={isLandscape ? [styles.fsYoutubePlayer, {
+              left: (playerSize.width - fullscreenVideoWidth) / 2,
+              top: (playerSize.height - fullscreenVideoHeight) / 2,
+            }] : undefined}
+            webViewStyle={isLandscape ? fullscreenWebViewFrame : undefined}
+            webViewProps={isLandscape ? {
+              containerStyle: fullscreenWebViewFrame,
+              automaticallyAdjustContentInsets: false,
+              contentInsetAdjustmentBehavior: "never",
+              scrollEnabled: false,
+            } : undefined}
             play={isPlaying}
             videoId={youtubeVideoId}
             onChangeState={onYoutubeStateChange}
@@ -1270,8 +1294,9 @@ const styles = StyleSheet.create({
   fsTagScroll: { flex: 1 },
   fsTagScrollContent: { paddingBottom: 20 },
   fsRecordedTags: { padding: 15 },
-  fsVideoPlayerArea: { flex: 1, width: "100%", height: "100%" },
-  fsYoutubeContainer: { flex: 1, width: "100%", justifyContent: "center" },
+  fsVideoPlayerArea: { flex: 1, minHeight: 0, width: "100%", height: undefined },
+  fsYoutubeContainer: { ...StyleSheet.absoluteFillObject, overflow: "hidden" },
+  fsYoutubePlayer: { position: "absolute", flexShrink: 0 },
 
   fsTagArea: {
     marginBottom: 10,

@@ -1025,6 +1025,91 @@ test("the detail player extracts the video ID from Shorts and uppercase YouTube 
     assert.equal(player?.props.videoId, url.includes("shorts") ? "abcdefghijk" : "lmnopqrstuv");
   }
 });
+
+for (const os of ["android", "ios"]) {
+  test(`${os}: detail YouTube fits the measured viewport through rotation and tag list toggles`, () => {
+    const e = screenEnvironment("ProjectDetailScreen", { os });
+    const player = () => walk(e.h.tree, node => node.type === "YoutubePlayer")[0].props;
+    const viewport = () => walk(e.h.tree, node => node.props.testID === "video-player-area")[0].props;
+    const viewportStyle = () => Object.assign({}, ...viewport().style.filter(Boolean));
+    const measure = (width, height) => {
+      viewport().onLayout({ nativeEvent: { layout: { width, height } } });
+      e.render();
+    };
+
+    assert.equal(player().height, 220);
+    assert.equal(viewportStyle().height, 220);
+    player().onChangeState("playing");
+    e.render();
+    const { key, ref } = player();
+    e.setDimensions({ width: 844, height: 390 });
+
+    for (const [width, height, expectedWidth, expectedHeight, toggle] of [
+      [730, 294, 294 * 16 / 9, 294],
+      [438, 294, 438, 438 * 9 / 16, "◀ タグリスト"],
+      [730, 318, 318 * 16 / 9, 318, "▶ 隠す"],
+    ]) {
+      if (toggle) {
+        button(e.h, toggle).onPress();
+        e.render();
+      }
+      const style = viewportStyle();
+      assert.equal(style.height, undefined, "landscape must use the available height");
+      assert.equal(style.maxHeight, undefined, "landscape must not cap the viewport height");
+      assert.equal(style.flex, 1, "the viewport must fill the video column");
+      measure(width, height);
+      const props = player();
+      assert.equal(props.height, expectedHeight);
+      assert.equal(props.width, expectedWidth);
+      const position = Object.assign({}, ...props.viewContainerStyle);
+      assert.equal(position.position, "absolute");
+      assert.equal(position.left, (width - expectedWidth) / 2);
+      assert.equal(position.top, (height - expectedHeight) / 2);
+      for (const frame of [props.webViewStyle, props.webViewProps.containerStyle]) {
+        assert.equal(frame.width, expectedWidth);
+        assert.equal(frame.height, expectedHeight);
+        assert.equal(frame.flex, 0);
+      }
+      assert.equal(props.webViewProps.automaticallyAdjustContentInsets, false);
+      assert.equal(props.webViewProps.contentInsetAdjustmentBehavior, "never");
+      assert.equal(props.webViewProps.scrollEnabled, false);
+      assert.equal(props.key, key);
+      assert.equal(props.ref, ref);
+      assert.equal(props.play, true);
+    }
+
+    e.setDimensions({ width: 390, height: 844 });
+    measure(390, 220);
+    assert.equal(player().height, 220);
+    assert.equal(viewportStyle().height, 220);
+    assert.equal(player().width, undefined);
+    assert.equal(player().webViewProps, undefined);
+    assert.equal(player().key, key);
+    assert.equal(player().ref, ref);
+    assert.equal(player().play, true);
+    e.h.unmount();
+  });
+}
+
+test("detail direct video uses contain before and after rotation", () => {
+  const e = screenEnvironment("ProjectDetailScreen");
+  const url = "https://example.com/video.mp4";
+  e.props.projects[0].videoUrl = url;
+  e.render();
+  const player = () => walk(e.h.tree, node => node.type === "Video")[0].props;
+  assert.equal(player().resizeMode, "contain");
+  const { key, ref } = player();
+
+  e.setDimensions({ width: 844, height: 390 });
+  button(e.h, "◀ タグリスト").onPress();
+  e.render();
+  assert.equal(player().source.uri, url);
+  assert.equal(player().resizeMode, "contain");
+  assert.equal(player().key, key);
+  assert.equal(player().ref, ref);
+  e.h.unmount();
+});
+
 test("tagging opens existing projects, chooses multiple destinations, and offers registration without auto-publishing", async () => {
   const unregistered = screenEnvironment("ProjectDetailScreen");
   await button(unregistered.h, "タグ付けした場面を見返す").onPress(); unregistered.render();
