@@ -262,7 +262,7 @@ for (const os of ["android", "ios"]) {
   });
 }
 
-function screenEnvironment(name, { role = "owner", registration = { status: "ready", byVideo: { a: [] }, retry: idle }, params = {}, os = "android", popupEnabled = true, adResult = async () => false, onAdBlock = idle, clipboard = {}, youtube = { canUpload: async () => false } } = {}) {
+function screenEnvironment(name, { role = "owner", registration = { status: "ready", byVideo: { a: [] }, retry: idle }, params = {}, os = "android", popupEnabled = true, adResult = async () => false, onAdBlock = idle, clipboard = {}, youtube = { canUpload: async () => false }, readLatestTags } = {}) {
   const h = hooks(), navigationCalls = [], alerts = [], writes = [], historyRequests = [], adAttempts = [];
   const projectLists = [];
   let focused = true, teamId = "team";
@@ -277,12 +277,14 @@ function screenEnvironment(name, { role = "owner", registration = { status: "rea
   const modules = {
     react: h.react, "react-native": screenNative, "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
     "expo-av": { Video: "Video", ResizeMode: { CONTAIN: "contain" } }, "expo-clipboard": clipboard,
+    "expo-crypto": { randomUUID: () => "test-tag" },
     "react-native-youtube-iframe": { __esModule: true, default: "YoutubePlayer" },
     "expo-screen-orientation": { unlockAsync: async () => {}, lockAsync: async () => {}, OrientationLock: {} },
     "@react-navigation/native": { CommonActions: {}, useIsFocused: () => focused, usePreventRemove: idle },
     "../ads/AdManager": { useAds: () => ({ setInterstitialBlocked: onAdBlock, showAfterTagPublication: isCurrent => { adAttempts.push(isCurrent); return adResult(isCurrent); } }) },
     "../AuthContext": { useAuth: () => ({ activeTeamId: teamId, user: { uid: "self" } }) }, "../firebase": { auth: { currentUser: { uid: "self" } } },
     "../utils/recordedTagPermissions": permissions, "../utils/videoViewingGuidance": guidance,
+    "../utils/recordedTagEditing": require("../utils/recordedTagEditing"),
     "../utils/clipPlaybackTransition": require("../utils/clipPlaybackTransition"), "../utils/tacticalNotes": require("../utils/tacticalNotes"),
     "../utils/youtubePlaybackRateBridge": require("../utils/youtubePlaybackRateBridge"),
     "../utils/videoUrl": require("../utils/videoUrl"),
@@ -290,9 +292,20 @@ function screenEnvironment(name, { role = "owner", registration = { status: "rea
     "../services/youtubeUploadService": { loadUploadRegistration: async () => null, getUploadedVideoUrl: uploadedUrl, ...youtube },
     "../hooks/useVideoViewingRegistration": { useVideoViewingRegistration: () => registration },
     "../hooks/useVideoPlaybackRate": load("src/hooks/useVideoPlaybackRate.js", { react: h.react }),
+    "../hooks/useVideoFullscreenOrientation": { useVideoFullscreenOrientation: () => ({ openLandscape: async () => {}, closeLandscape: idle }) },
+    "../services/recordedTagService": {
+      mutateProjectRecordedTags: (team, id, change) => {
+        const d = deferred();
+        const tags = readLatestTags?.() ?? (props.projects.find((project) => project.id === id)?.tags || []);
+        const result = change(tags);
+        writes.push({ ...d, args: [team, id, { tags: result.tags }] });
+        return d.promise.then(() => result);
+      },
+    },
     "../services/historyDataService": { subscribeProjectsByIds: (_team, _ids, next) => { next([v]); return idle; }, subscribeHistoryDocument: (team, _name, id, next) => { historyRequests.push({ team, id, next }); return idle; } },
     "../components/HistoryLoadingControls": { __esModule: true, default: "HistoryLoadingControls" },
     "../components/GuideHelpLink": { __esModule: true, default: "GuideHelpLink" },
+    "../components/RecordedTagEditor": { __esModule: true, default: "RecordedTagEditor" },
     "../components/VideoTagSize": loadTagSizes(h, {}, () => tagSize),
     "../components/VideoViewingRegistrationModal": { __esModule: true, default: "ViewingModal", ViewingProjectPicker: "ViewingPicker" },
     "../services/firestoreService": {
@@ -1064,6 +1077,19 @@ test("failed tag publication keeps private tags and exposes a retry instead of c
   assert.ok(button(e.h, "📢 自分のみのタグ(1件)を一括公開"));
   assert.equal(e.alerts.at(-1)[0], "公開エラー");
   assert.equal(walk(e.h.tree, node => node.type === "ViewingModal").length, 0);
+});
+
+test("bulk publication preserves another device's edits and publishes only the confirmed tags", async () => {
+  const e = screenEnvironment("ProjectDetailScreen", { readLatestTags: () => latest });
+  const original = e.props.projects[0].tags[0];
+  const latest = [{ ...original, label: "速攻" }, { ...original, id: "added-later", label: "守備" }];
+  button(e.h, "📢 自分のみのタグ(1件)を一括公開").onPress();
+  const saving = e.alerts.at(-1)[2].find((item) => item.text === "公開する").onPress();
+  assert.deepEqual(plain(e.writes[0].args[2].tags), [
+    { ...latest[0], status: "shared" }, latest[1],
+  ]);
+  e.writes[0].resolve();
+  await saving;
 });
 
 test("repeat additions do not write; source deletions and removed tags prevent new creation", async () => {

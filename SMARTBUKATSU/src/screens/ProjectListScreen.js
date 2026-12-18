@@ -25,21 +25,27 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Video, ResizeMode } from "expo-av";
 import * as ExpoClipboard from "expo-clipboard";
 import YoutubePlayer from "react-native-youtube-iframe";
-import * as ScreenOrientation from "expo-screen-orientation";
 
 import { useAuth } from "../AuthContext";
 import { canEditRecordedTag, canViewRecordedTag } from "../utils/recordedTagPermissions";
+import {
+  DEFAULT_CLIP_POST_SECONDS, DEFAULT_CLIP_PRE_SECONDS,
+  DEFAULT_TAGS, getRecordedTagOptions, normalizeClipSeconds,
+} from "../utils/recordedTagEditing";
 import { createClipPlaybackTransition } from "../utils/clipPlaybackTransition";
 import { CommonActions, useIsFocused } from "@react-navigation/native";
 import { subscribeHistoryDocument, subscribeProjectsByIds } from "../services/historyDataService";
 import HistoryLoadingControls from "../components/HistoryLoadingControls";
 import GuideHelpLink from "../components/GuideHelpLink";
+import RecordedTagEditor from "../components/RecordedTagEditor";
 import { getCompactTagLayout, useVideoTagSize, VideoTagSizeButton } from "../components/VideoTagSize";
 import YoutubeUploadPanel, { YoutubeConnectionControl } from "../components/YoutubeUploadPanel";
 import { canUpload, getUploadedVideoUrl, loadUploadRegistration, saveUploadedProject } from "../services/youtubeUploadService";
 import VideoViewingRegistrationModal, { ViewingProjectPicker } from "../components/VideoViewingRegistrationModal";
 import { useVideoViewingRegistration } from "../hooks/useVideoViewingRegistration";
 import { useVideoPlaybackRate } from "../hooks/useVideoPlaybackRate";
+import { useVideoFullscreenOrientation } from "../hooks/useVideoFullscreenOrientation";
+import { saveProjectRecordedTag } from "../services/recordedTagService";
 import { YOUTUBE_PLAYBACK_RATE_BRIDGE } from "../utils/youtubePlaybackRateBridge";
 import { inspectVideoUrl } from "../utils/videoUrl";
 import { canManageViewingProject, hasViewingTags, viewingPermissions } from "../utils/videoViewingGuidance";
@@ -68,14 +74,11 @@ const COLORS = {
 
 const DEFAULT_TAG_GROUP_ID = "__default_tag_group__";
 const EMPTY_LIST = [];
-const DEFAULT_TAGS = ["得点", "罰則", "2min", "ナイス"];
 const DEFAULT_TAG_GROUP = {
   id: DEFAULT_TAG_GROUP_ID,
   name: "基本タグ",
   tags: DEFAULT_TAGS,
 };
-const DEFAULT_CLIP_PRE_SECONDS = 5;
-const DEFAULT_CLIP_POST_SECONDS = 3;
 const FULLSCREEN_CONTROL_TOP = 20;
 const VIDEO_TAG_GAP = 8;
 // Set false to restore the previous fixed layout for the note scene picker.
@@ -214,11 +217,6 @@ const buildProjectHierarchyRows = (
   return rows;
 };
 
-const normalizeClipSeconds = (value, fallback) => {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : fallback;
-};
-
 const ProjectListScreen = ({
   navigation,
   route,
@@ -314,6 +312,12 @@ const ProjectListScreen = ({
   // percentage limits on the outer view alone can leave the iframe clipped.
   const fullscreenWebViewFrame = { flex: 0, width: fullscreenVideoWidth, height: fullscreenVideoHeight };
   const [clipToastMessage, setClipToastMessage] = useState(null);
+  const [tagEditNotice, setTagEditNotice] = useState("");
+  useEffect(() => {
+    if (!tagEditNotice) return undefined;
+    const timer = setTimeout(() => setTagEditNotice(""), 5000);
+    return () => clearTimeout(timer);
+  }, [tagEditNotice]);
   const [viewingDraftVideos, setViewingDraftVideos] = useState(null);
   const [viewingChoices, setViewingChoices] = useState(null);
   const viewingScreenActive = useRef(focused);
@@ -604,7 +608,15 @@ const ProjectListScreen = ({
     setPlaybackMode(nextMode);
   };
 
-  const [currentClipIndex, setCurrentClipIndex] = useState(initialNotePlayback.current.index);
+  const [selectedClipIndex, setCurrentClipIndex] = useState(initialNotePlayback.current.index);
+  const [fullscreenTagEdit, setFullscreenTagEdit] = useState(null);
+  const [pausedForTagEdit, setPausedForTagEdit] = useState(null);
+  const fullscreenTagEditorOpen = Boolean(fullscreenTagEdit && focused &&
+    fullscreenTagEdit.teamId === activeTeamId && fullscreenTagEdit.uid === currentUserUid);
+  const pausedClipIndex = pausedForTagEdit && pausedForTagEdit.teamId === activeTeamId
+    ? currentClips.findIndex((clip) => noteClipKey(clip) === pausedForTagEdit.clipKey) : -1;
+  const currentClipIndex = pausedClipIndex >= 0 ? pausedClipIndex : pausedForTagEdit
+    ? Math.max(0, Math.min(selectedClipIndex, currentClips.length - 1)) : selectedClipIndex;
   const [clipSelectionVersion, setClipSelectionVersion] = useState(0);
   const transitionRef = useRef(null);
   if (!transitionRef.current) {
@@ -613,6 +625,7 @@ const ProjectListScreen = ({
   const transition = transitionRef.current;
   const requestClipTransition = () => {
     noteResumeRef.current = null;
+    setPausedForTagEdit(null);
     transition.cancel();
     setClipSelectionVersion((version) => version + 1);
     setIsPlaying(false);
@@ -637,34 +650,11 @@ const ProjectListScreen = ({
   const [editingProject, setEditingProject] = useState(null);
   const [editTitle, setEditTitle] = useState("");
 
-  useEffect(() => {
-    ScreenOrientation.unlockAsync().catch(() => {});
-    return () => {
-      ScreenOrientation.lockAsync(
-        ScreenOrientation.OrientationLock.PORTRAIT_UP,
-      ).catch(() => {});
-    };
-  }, []);
-
-  const openLandscapeMode = async () => {
+  const { openLandscape, closeLandscape: closeLandscapeMode } = useVideoFullscreenOrientation(focused);
+  const openLandscapeMode = () => {
     // Apply the target layout before rotation begins, not after its promise.
     setIsSideUiVisible(false);
-    try {
-      await ScreenOrientation.lockAsync(
-        ScreenOrientation.OrientationLock.LANDSCAPE_RIGHT,
-      );
-    } catch (e) {}
-  };
-
-  const closeLandscapeMode = async () => {
-    try {
-      await ScreenOrientation.lockAsync(
-        ScreenOrientation.OrientationLock.PORTRAIT_UP,
-      );
-      setTimeout(async () => {
-        await ScreenOrientation.unlockAsync();
-      }, 2000);
-    } catch (e) {}
+    return openLandscape().catch(() => {});
   };
 
   useEffect(() => {
@@ -683,6 +673,14 @@ const ProjectListScreen = ({
   }, [selectedHighlightProject, selectedHighlightProjectId, highlightPending]);
 
   const currentClip = currentClips[currentClipIndex] || null;
+  const tagEditContext = useRef(null);
+  tagEditContext.current = { focused, activeTeamId, viewingViewer };
+  useEffect(() => {
+    setFullscreenTagEdit(null);
+    setPausedForTagEdit(null);
+    setTagEditNotice("");
+  }, [focused, activeTeamId, currentUserUid]);
+  const closeFullscreenTagEditor = useCallback(() => setFullscreenTagEdit(null), []);
   // Unrelated project updates should not restart the selected clip.
   const clipPlaybackKey = JSON.stringify([
     currentClip?.projectId, currentClip?.id, currentClip?.url,
@@ -785,18 +783,53 @@ const ProjectListScreen = ({
 
   const handleEditClip = (clip) => {
     const sourceProject = getEditableClipProject(clip);
-    if (!sourceProject) return;
+    if (!sourceProject || (isLandscape && !activeTeamId)) return;
     Keyboard.dismiss();
     transition.cancel();
+    setIsPlaying(false);
+    if (isLandscape) {
+      setSpeedMenuOpen(false);
+      setPausedForTagEdit({ teamId: activeTeamId, clipKey: currentClip && noteClipKey(currentClip), position: videoTime });
+      setFullscreenTagEdit({
+        teamId: activeTeamId, uid: currentUserUid, projectId: sourceProject.id,
+        tag: sourceProject.tags.find((tag) => tag.id === clip.id),
+        options: getRecordedTagOptions(sourceProject, activeTagGroups.find((group) => group.id === sourceProject.tagGroupId)),
+        preSec: normalizeClipSeconds(sourceProject.clipPreSeconds, DEFAULT_CLIP_PRE_SECONDS),
+        postSec: normalizeClipSeconds(sourceProject.clipPostSeconds, DEFAULT_CLIP_POST_SECONDS),
+      });
+      if (!ytId) void videoRef.current?.pauseAsync?.().catch(() => {});
+      return;
+    }
     isClipEditingRef.current = true;
     setIsClipEditing(true);
-    setIsPlaying(false);
     navigation.navigate("ProjectDetail", {
       project: sourceProject,
       userRole,
       canEditTags,
       editRecordedTagId: clip.id,
     });
+  };
+
+  const isCurrentTagEditScope = (session) => {
+    const context = tagEditContext.current;
+    return context.focused && context.activeTeamId === session.teamId && context.viewingViewer.currentUserUid === session.uid;
+  };
+
+  const commitFullscreenTagEdit = async (edit) => {
+    const session = fullscreenTagEdit;
+    const { teamId, projectId, tag } = session;
+    const getViewer = () => isCurrentTagEditScope(session) ? tagEditContext.current.viewingViewer : null;
+    const viewer = getViewer();
+    if (!viewer || !canEditRecordedTag(tag, viewer)) return "unavailable";
+
+    const { status, tags } = await saveProjectRecordedTag(teamId, projectId, tag, edit, getViewer);
+    if (status !== "saved" || !isCurrentTagEditScope(session)) return status;
+    const updateTags = (items) => items.map((item) => item.id === projectId ? { ...item, tags } : item);
+    setProjects?.(updateTags);
+    setReferencedProjects(updateTags);
+    setFullscreenTagEdit((current) => current === session ? null : current);
+    setTagEditNotice(edit ? "タグを更新しました" : "切り抜きを削除しました");
+    return status;
   };
 
   const playNextClip = (token) => {
@@ -826,14 +859,18 @@ const ProjectListScreen = ({
       setIsPlaying(false);
       return undefined;
     }
-    if (!currentClip || isClipEditing || hasReachedPlaylistEnd ||
+    if (!currentClip || isClipEditing || fullscreenTagEditorOpen || hasReachedPlaylistEnd ||
         activeTab !== "summary" || !selectedHighlightProjectId) return undefined;
 
     const saved = notePlayback && noteResumeRef.current;
     const resume = saved && saved.clipKey === noteClipKey(currentClip) && saved.sourceUrl === currentClip.sourceUrl &&
       saved.start === currentClip.start && saved.end === currentClip.end ? saved : null;
-    const token = transition.begin(clipPlaybackKey, resume ? { ...currentClip, start: resume.positionSeconds } : currentClip);
-    token.shouldPlay = resume ? resume.isPlaying : true;
+    const pause = pausedForTagEdit?.teamId === activeTeamId && pausedForTagEdit;
+    const pausedPosition = pause && pause.clipKey === noteClipKey(currentClip) &&
+      pause.position >= currentClip.start && pause.position < currentClip.end ? pause.position : currentClip.start;
+    const start = resume ? resume.positionSeconds : pausedPosition;
+    const token = transition.begin(clipPlaybackKey, { ...currentClip, start });
+    token.shouldPlay = resume ? resume.isPlaying : !pause;
     setIsPlaying(false);
     const fail = () => {
       if (!transition.isCurrent(token)) return;
@@ -896,6 +933,8 @@ const ProjectListScreen = ({
   }, [
     clipPlaybackKey,
     isClipEditing,
+    fullscreenTagEditorOpen,
+    pausedForTagEdit,
     hasReachedPlaylistEnd,
     activeTab,
     selectedHighlightProjectId,
@@ -2076,6 +2115,14 @@ const ProjectListScreen = ({
     setNotePlaybackError(clipPlaybackKey);
   };
 
+  const renderFullscreenButton = () => !useScrollableNotePicker && (
+    <TouchableOpacity style={styles.fullscreenBtn} accessibilityRole="button"
+      accessibilityLabel={isLandscape ? "全画面を閉じる" : "全画面にする"}
+      onPress={isLandscape ? closeLandscapeMode : openLandscapeMode}>
+      <Text style={styles.fullscreenBtnText}>{isLandscape ? "><" : "[  ]"}</Text>
+    </TouchableOpacity>
+  );
+
   const renderVideoPlayer = () => (
     <View
       testID="video-player-area"
@@ -2197,16 +2244,7 @@ const ProjectListScreen = ({
           {renderSpeedOptions(true)}
           {renderSpeedError(true)}
         </View>}
-        {!useScrollableNotePicker && <TouchableOpacity
-          style={styles.fullscreenBtn}
-          accessibilityRole="button"
-          accessibilityLabel={isLandscape ? "全画面を閉じる" : "全画面にする"}
-          onPress={isLandscape ? closeLandscapeMode : openLandscapeMode}
-        >
-          <Text style={styles.fullscreenBtnText}>
-            {isLandscape ? "><" : "[  ]"}
-          </Text>
-        </TouchableOpacity>}
+        {renderFullscreenButton()}
       </View>
     </View>
   );
@@ -2328,7 +2366,10 @@ const ProjectListScreen = ({
     >
       <StatusBar hidden={isLandscape} />
 
-      <ScreenBody style={{ flex: 1, minHeight: 0 }} {...(notePlayback ? { behavior: Platform.OS === "ios" ? "padding" : undefined } : {})} {...(scrollNotePickerDetail ? {
+      <ScreenBody style={{ flex: 1, minHeight: 0 }}
+        accessibilityElementsHidden={fullscreenTagEditorOpen}
+        importantForAccessibility={fullscreenTagEditorOpen ? "no-hide-descendants" : "auto"}
+        {...(notePlayback ? { behavior: Platform.OS === "ios" ? "padding" : undefined } : {})} {...(scrollNotePickerDetail ? {
         contentContainerStyle: styles.notePickerScrollContent,
         keyboardShouldPersistTaps: "handled",
         onScrollBeginDrag: Keyboard.dismiss,
@@ -2421,6 +2462,7 @@ const ProjectListScreen = ({
                   >
                     条件に一致するシーンはありません。
                   </Text>
+                  {isLandscape && <View style={[styles.videoControls, { justifyContent: "flex-end" }]}>{renderFullscreenButton()}</View>}
                 </View>
               ) : (
                 renderVideoPlayer()
@@ -2488,6 +2530,14 @@ const ProjectListScreen = ({
       </View>
       {scrollNotePickerDetail && currentClips.length > 0 && renderNoteSelectionControls()}
       </ScreenBody>
+
+      {tagEditNotice && !fullscreenTagEditorOpen ? <Text accessibilityRole="alert" style={styles.tagEditNotice}>{tagEditNotice}</Text> : null}
+      {fullscreenTagEditorOpen && (
+        <RecordedTagEditor inline tag={fullscreenTagEdit.tag} options={fullscreenTagEdit.options}
+          preSec={fullscreenTagEdit.preSec} postSec={fullscreenTagEdit.postSec}
+          onClose={closeFullscreenTagEditor} onCommit={commitFullscreenTagEdit}
+          onDetachedError={(message) => { if (isCurrentTagEditScope(fullscreenTagEdit)) setTagEditNotice(message); }} />
+      )}
 
       {focused && viewingDraftVideos && <VideoViewingRegistrationModal
         teamId={activeTeamId} videos={viewingDraftVideos} viewer={viewingViewer}
@@ -2946,6 +2996,8 @@ const ProjectListScreen = ({
 };
 
 const styles = StyleSheet.create({
+  tagEditNotice: { position: "absolute", top: "25%", left: "20%", right: "20%", padding: 10,
+    zIndex: 150, borderRadius: 8, textAlign: "center", backgroundColor: "#222", color: "#fff" },
   viewingGuide: { backgroundColor: "#eaf5ff", borderRadius: 10, padding: 14, marginBottom: 12 },
   viewingGuideTitle: { fontWeight: "bold", fontSize: 15, color: "#234e70", marginBottom: 6 },
   viewingGuideText: { color: "#334e68", fontSize: 13, lineHeight: 20 },

@@ -15,10 +15,10 @@ import {
   useWindowDimensions,
   InputAccessoryView,
   Button,
-  Switch,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import GuideHelpLink from "../components/GuideHelpLink";
+import RecordedTagEditor from "../components/RecordedTagEditor";
 import { getCompactTagLayout, useVideoTagSize, VideoTagSizeButton } from "../components/VideoTagSize";
 import VideoViewingRegistrationModal, { ViewingProjectPicker } from "../components/VideoViewingRegistrationModal";
 import { useVideoViewingRegistration } from "../hooks/useVideoViewingRegistration";
@@ -28,34 +28,26 @@ import { usePreventRemove, useIsFocused } from "@react-navigation/native";
 import { subscribeProjectsByIds } from "../services/historyDataService";
 import { Video, ResizeMode } from "expo-av";
 import YoutubePlayer from "react-native-youtube-iframe";
-import * as ScreenOrientation from "expo-screen-orientation";
+import { randomUUID } from "expo-crypto";
 
 import { useAuth } from "../AuthContext";
 import { useAds } from "../ads/AdManager";
 import { auth } from "../firebase";
 import { updateProject } from "../services/firestoreService";
+import { mutateProjectRecordedTags, saveProjectRecordedTag } from "../services/recordedTagService";
+import { useVideoFullscreenOrientation } from "../hooks/useVideoFullscreenOrientation";
+import {
+  DEFAULT_CLIP_POST_SECONDS, DEFAULT_CLIP_PRE_SECONDS,
+  DEFAULT_TAGS, getRecordedTagOptions, normalizeClipSeconds, splitTagLabel,
+} from "../utils/recordedTagEditing";
 import {
   isRecordedTagOwner,
   canViewRecordedTag,
   canEditRecordedTag,
 } from "../utils/recordedTagPermissions";
 
-const DEFAULT_TAGS = ["得点", "罰則", "2min", "ナイス"];
-const DEFAULT_CLIP_PRE_SECONDS = 5;
-const DEFAULT_CLIP_POST_SECONDS = 3;
 // Trial: set false and reload to restore the inline-only viewing guidance.
 const POST_PUBLISH_VIEWING_PROMPT_ENABLED = true;
-
-const normalizeClipSeconds = (value, fallback = 0) => {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : fallback;
-};
-
-const splitTagLabel = (label) =>
-  String(label || "")
-    .split("+")
-    .map((tag) => tag.trim())
-    .filter((tag, index, tags) => tag && tags.indexOf(tag) === index);
 
 const ProjectDetailScreen = ({
   route,
@@ -109,12 +101,8 @@ const ProjectDetailScreen = ({
     return activeTagGroups.find((group) => group.id === project.tagGroupId) || null;
   }, [activeTagGroups, project.tagGroupId]);
 
-  const defaultQuickTags = DEFAULT_TAGS;
-  const currentQuickTags = useMemo(() => {
-    if (selectedTagGroup?.tags?.length) return selectedTagGroup.tags;
-    if (project.quickTags?.length) return project.quickTags;
-    return defaultQuickTags;
-  }, [selectedTagGroup, project.quickTags, defaultQuickTags]);
+  const currentQuickTags = useMemo(() => getRecordedTagOptions(project, selectedTagGroup),
+    [project, selectedTagGroup]);
 
   const [quickTags, setQuickTags] = useState(currentQuickTags);
   const usesTagGroup = Boolean(project.tagGroupId);
@@ -139,16 +127,6 @@ const ProjectDetailScreen = ({
     return () => { viewingScreenActive.current = false; };
   }, [focused]);
   const [editingRecordedTag, setEditingRecordedTag] = useState(null);
-  const [editingRecordedTags, setEditingRecordedTags] = useState([]);
-  const [editingUseCustomClipDuration, setEditingUseCustomClipDuration] =
-    useState(false);
-  const [editingPreSec, setEditingPreSec] = useState(
-    DEFAULT_CLIP_PRE_SECONDS,
-  );
-  const [editingPostSec, setEditingPostSec] = useState(
-    DEFAULT_CLIP_POST_SECONDS,
-  );
-
   const registeredTagSet = useMemo(() => new Set(quickTags), [quickTags]);
 
   const getUnregisteredTags = useCallback(
@@ -217,7 +195,7 @@ const ProjectDetailScreen = ({
   }, [postPublishPromptPending, focused, activeTeamId, currentUserUid, hasTagsForViewing, isSharingTags, project.id,
     viewingRegistration.status, viewingRegistration.byVideo, viewingAccess.canCreate, viewingAccess.canAdd]);
   const recordedTagStateRef = useRef(null);
-  recordedTagStateRef.current = { tags: localTags, viewer: tagViewer };
+  recordedTagStateRef.current = { tags: localTags, viewer: tagViewer, canEditVideoTags };
 
   const getEditableRecordedTag = (id) => {
     if (!id) return null;
@@ -366,7 +344,7 @@ const ProjectDetailScreen = ({
       setQuickTags(
         updatedGroup?.tags?.length
           ? updatedGroup.tags
-          : updatedProject.quickTags || defaultQuickTags,
+          : updatedProject.quickTags || DEFAULT_TAGS,
       );
     } else {
       setQuickTags(currentQuickTags);
@@ -390,32 +368,12 @@ const ProjectDetailScreen = ({
     }
   }, [projectVideoUrl]);
 
-  useEffect(() => {
-    ScreenOrientation.unlockAsync().catch(() => {});
-    return () => {
-      ScreenOrientation.lockAsync(
-        ScreenOrientation.OrientationLock.PORTRAIT_UP,
-      ).catch(() => {});
-    };
-  }, []);
+  const { openLandscape, closeLandscape: closeLandscapeMode } = useVideoFullscreenOrientation(focused);
 
   const openLandscapeMode = async () => {
     try {
-      await ScreenOrientation.lockAsync(
-        ScreenOrientation.OrientationLock.LANDSCAPE_RIGHT,
-      );
+      await openLandscape();
       setIsSideUiVisible(false);
-    } catch (e) {}
-  };
-
-  const closeLandscapeMode = async () => {
-    try {
-      await ScreenOrientation.lockAsync(
-        ScreenOrientation.OrientationLock.PORTRAIT_UP,
-      );
-      setTimeout(async () => {
-        await ScreenOrientation.unlockAsync();
-      }, 2000);
     } catch (e) {}
   };
 
@@ -518,6 +476,17 @@ const ProjectDetailScreen = ({
     }
   };
 
+  const recordedTagScope = { teamId: activeTeamId, projectId: project.id, uid: currentUserUid };
+  const isCurrentRecordedTagScope = () => adSafety.current?.teamId === recordedTagScope.teamId &&
+    adSafety.current?.projectId === recordedTagScope.projectId && adSafety.current?.uid === recordedTagScope.uid;
+
+  const applySavedTags = (tags) => {
+    const update = (items) => items.map((item) => item.id === project.id ? { ...item, tags } : item);
+    setLocalTags(tags);
+    setProjects?.(update);
+    setReferencedProjects(update);
+  };
+
   const executeAddTag = async () => {
     if (!canEditVideoTags) return;
     if (selectedQuickTags.length === 0) return;
@@ -525,7 +494,7 @@ const ProjectDetailScreen = ({
     const label = selectedQuickTags.join(" + ");
 
     const newTag = {
-      id: "tag_" + Date.now(),
+      id: `tag_${randomUUID()}`,
       videoTime,
       label,
       user: displayUserName,
@@ -534,30 +503,22 @@ const ProjectDetailScreen = ({
       useCustomClipDuration: false,
     };
 
-    const newTags = [...localTags, newTag].sort(
-      (a, b) => a.videoTime - b.videoTime,
-    );
-
     isRecordingTagRef.current = true;
     setIsRecordingTag(true);
     try {
       const safeTeamId = activeTeamId || "test_team";
-      await updateProject(safeTeamId, project.id, { tags: newTags });
-
-      setLocalTags(newTags);
+      const result = await mutateProjectRecordedTags(safeTeamId, project.id, (tags) => {
+        if (!isCurrentRecordedTagScope() || !recordedTagStateRef.current.canEditVideoTags) return { status: "unavailable" };
+        return { status: "saved", tags: [...tags, newTag].sort((a, b) => a.videoTime - b.videoTime) };
+      });
+      if (!isCurrentRecordedTagScope()) return;
+      if (result.status !== "saved") throw new Error("記録先を更新できません");
+      applySavedTags(result.tags);
       setSelectedQuickTags([]);
-
-      if (setProjects) {
-        setProjects((prev) =>
-          prev.map((p) =>
-            p.id === project.id ? { ...p, tags: newTags } : p,
-          ),
-        );
-      }
 
       showToast(`✅ タグを記録しました（未公開）`);
     } catch (error) {
-      Alert.alert(
+      if (isCurrentRecordedTagScope()) Alert.alert(
         "記録エラー",
         "タグを記録できませんでした。通信状態を確認して、もう一度お試しください。",
       );
@@ -570,39 +531,42 @@ const ProjectDetailScreen = ({
   const handleBulkShareTags = async () => {
     if (publicationAdBusy.current) return;
     if (!canEditVideoTags || isRecordingTagRef.current || isSharingTagsRef.current) return;
-    const privateTagsCount = localTags.filter(
-      (t) => t.status === "private" && isRecordedTagOwner(t, tagViewer),
-    ).length;
-    if (privateTagsCount === 0) return;
-    const scope = { teamId: activeTeamId, projectId: project.id, uid: currentUserUid };
-    const sameScope = () => adSafety.current?.teamId === scope.teamId &&
-      adSafety.current?.projectId === scope.projectId && adSafety.current?.uid === scope.uid;
+    const privateTagIds = new Set(localTags.filter(
+      (tag) => tag.status === "private" && isRecordedTagOwner(tag, tagViewer),
+    ).map((tag) => tag.id));
+    if (!privateTagIds.size) return;
 
     Alert.alert(
       "一括公開",
-      `記録済みの未公開タグ ${privateTagsCount}件 をすべてチームに公開しますか？`,
+      `記録済みの未公開タグ ${privateTagIds.size}件 をすべてチームに公開しますか？`,
       [
         { text: "キャンセル", style: "cancel" },
         {
           text: "公開する",
           onPress: async () => {
-            if (isSharingTagsRef.current || isRecordingTagRef.current || !sameScope()) return;
+            if (isSharingTagsRef.current || isRecordingTagRef.current || !isCurrentRecordedTagScope()) return;
             isSharingTagsRef.current = true;
             setIsSharingTags(true);
-            const newTags = localTags.map((t) =>
-              t.status === "private" && isRecordedTagOwner(t, tagViewer)
-                ? { ...t, status: "shared" }
-                : t,
-            );
             try {
               const safeTeamId = activeTeamId || "test_team";
-              await updateProject(safeTeamId, project.id, { tags: newTags });
-              if (!sameScope()) return;
-              setLocalTags(newTags);
-              setProjects?.((prev) => prev.map((p) => p.id === project.id ? { ...p, tags: newTags } : p));
+              const result = await mutateProjectRecordedTags(safeTeamId, project.id, (tags) => {
+                const context = recordedTagStateRef.current;
+                if (!isCurrentRecordedTagScope() || !context.canEditVideoTags) return { status: "unavailable" };
+                const shouldPublish = (tag) => privateTagIds.has(tag.id) && tag.status === "private" &&
+                  isRecordedTagOwner(tag, context.viewer);
+                if (!tags.some(shouldPublish)) return { status: "unchanged", tags };
+                return { status: "saved", tags: tags.map((tag) => shouldPublish(tag) ? { ...tag, status: "shared" } : tag) };
+              });
+              if (!isCurrentRecordedTagScope()) return;
+              if (result.status === "unavailable") throw new Error("公開対象を更新できません");
+              applySavedTags(result.tags);
+              if (result.status === "unchanged") {
+                showToast("公開対象の未公開タグはありません");
+                return;
+              }
               showToast("📢 チーム全体に一括公開しました！");
               const isCurrent = () => viewingScreenActive.current && adSafety.current?.focused &&
-                sameScope() &&
+                isCurrentRecordedTagScope() &&
                 !adSafety.current.isPlaying && !adSafety.current.modal;
               // Do not interrupt playback or the existing viewing-registration prompt.
               // A skipped ad never retains a pending opportunity.
@@ -610,13 +574,13 @@ const ProjectDetailScreen = ({
               void Promise.resolve(showAfterTagPublication?.(isCurrent)).catch(() => false).finally(() => {
                 publicationAdBusy.current = false;
                 if (POST_PUBLISH_VIEWING_PROMPT_ENABLED && viewingScreenActive.current &&
-                    sameScope() &&
+                    isCurrentRecordedTagScope() &&
                     (viewingAccess.canCreate || viewingAccess.canAdd)) {
-                  setPostPublishPromptPending(scope); viewingRegistration.retry();
+                  setPostPublishPromptPending(recordedTagScope); viewingRegistration.retry();
                 }
               });
             } catch (error) {
-              Alert.alert("公開エラー", "タグを公開できませんでした。通信状態を確認して、もう一度お試しください。");
+              if (isCurrentRecordedTagScope()) Alert.alert("公開エラー", "タグを公開できませんでした。通信状態を確認して、もう一度お試しください。");
             } finally {
               isSharingTagsRef.current = false;
               setIsSharingTags(false);
@@ -629,11 +593,7 @@ const ProjectDetailScreen = ({
 
   const handleOpenRecordedTagEditor = (tag) => {
     if (!getEditableRecordedTag(tag.id)) return;
-    setEditingRecordedTag(tag);
-    setEditingRecordedTags(splitTagLabel(tag.label));
-    setEditingUseCustomClipDuration(tag.useCustomClipDuration === true);
-    setEditingPreSec(normalizeClipSeconds(tag.preSeconds, preSec));
-    setEditingPostSec(normalizeClipSeconds(tag.postSeconds, postSec));
+    setEditingRecordedTag({ ...tag });
   };
 
   const openedRecordedTagRequestRef = useRef(null);
@@ -657,105 +617,16 @@ const ProjectDetailScreen = ({
   }, [editRecordedTagId, project.id, projects, userRole, canEditTags,
     currentUserUid, displayUserName, navigation]);
 
-  const handleCloseRecordedTagEditor = () => {
-    setEditingRecordedTag(null);
-    setEditingRecordedTags([]);
-    setEditingUseCustomClipDuration(false);
-  };
-
-  const toggleEditingRecordedTag = (label) => {
-    if (!getEditableRecordedTag(editingRecordedTag?.id)) return;
-    setEditingRecordedTags((prev) =>
-      prev.includes(label)
-        ? prev.filter((tag) => tag !== label)
-        : [...prev, label],
-    );
-  };
-
-  const handleSaveRecordedTagLabels = async () => {
-    if (!getEditableRecordedTag(editingRecordedTag?.id)) return;
-    if (editingRecordedTags.length === 0) {
-      return Alert.alert("未選択", "タグを1件以上選択してください。");
-    }
-
-    const newLabel = editingRecordedTags.join(" + ");
-    const newTags = localTags.map((tag) => {
-      if (tag.id !== editingRecordedTag.id) return tag;
-
-      const updatedTag = {
-        ...tag,
-        label: newLabel,
-        useCustomClipDuration: editingUseCustomClipDuration,
-      };
-
-      if (editingUseCustomClipDuration) {
-        return {
-          ...updatedTag,
-          preSeconds: normalizeClipSeconds(editingPreSec, preSec),
-          postSeconds: normalizeClipSeconds(editingPostSec, postSec),
-        };
-      }
-
-      const { preSeconds: _preSeconds, postSeconds: _postSeconds, ...globalTag } =
-        updatedTag;
-      return globalTag;
-    });
-
-    try {
-      const safeTeamId = activeTeamId || "test_team";
-      await updateProject(safeTeamId, project.id, { tags: newTags });
-      setLocalTags(newTags);
-      handleCloseRecordedTagEditor();
-      setProjects?.((prev) =>
-        prev.map((p) => (p.id === project.id ? { ...p, tags: newTags } : p)),
-      );
-      showToast("タグを更新しました");
-    } catch (error) {
-      Alert.alert(
-        "保存エラー",
-        "タグを更新できませんでした。通信状態を確認して、もう一度お試しください。",
-      );
-    }
-  };
-
-  const handleDeleteRecordedTag = () => {
-    if (!getEditableRecordedTag(editingRecordedTag?.id)) return;
-
-    Alert.alert(
-      "切り抜きの削除",
-      "この切り抜きを削除しますか？この操作は元に戻せません。",
-      [
-        { text: "キャンセル", style: "cancel" },
-        {
-          text: "削除する",
-          style: "destructive",
-          onPress: async () => {
-            if (!getEditableRecordedTag(editingRecordedTag.id)) return;
-            const newTags = recordedTagStateRef.current.tags.filter(
-              (tag) => tag.id !== editingRecordedTag.id,
-            );
-
-            try {
-              const safeTeamId = activeTeamId || "test_team";
-              await updateProject(safeTeamId, project.id, { tags: newTags });
-              setLocalTags(newTags);
-              setProjects?.((prev) =>
-                prev.map((item) =>
-                  item.id === project.id ? { ...item, tags: newTags } : item,
-                ),
-              );
-              handleCloseRecordedTagEditor();
-              showToast("切り抜きを削除しました");
-            } catch (error) {
-              Alert.alert(
-                "削除エラー",
-                "切り抜きを削除できませんでした。通信状態を確認して、もう一度お試しください。",
-              );
-            }
-          },
-        },
-      ],
-    );
+  const commitRecordedTagEdit = async (edit) => {
+    if (!getEditableRecordedTag(editingRecordedTag?.id)) return "unavailable";
+    const sessionTag = editingRecordedTag;
+    const getViewer = () => isCurrentRecordedTagScope() ? recordedTagStateRef.current.viewer : null;
+    const { status, tags } = await saveProjectRecordedTag(activeTeamId || "test_team", project.id, sessionTag, edit, getViewer);
+    if (status !== "saved" || !isCurrentRecordedTagScope()) return status;
+    applySavedTags(tags);
+    setEditingRecordedTag((current) => current === sessionTag ? null : current);
+    showToast(edit ? "タグを更新しました" : "切り抜きを削除しました");
+    return status;
   };
 
   const handleCreateQuickTag = async () => {
@@ -1248,151 +1119,12 @@ const ProjectDetailScreen = ({
         </InputAccessoryView>
       )}
 
-      <Modal
-        visible={Boolean(editingRecordedTag) && canEditVideoTags}
-        onRequestClose={handleCloseRecordedTagEditor}
-        transparent={true}
-        animationType="fade"
-        supportedOrientations={[
-          "portrait",
-          "landscape",
-          "landscape-left",
-          "landscape-right",
-        ]}
-      >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : "height"}
-          style={styles.modalOverlay}
-        >
-          <ScrollView
-            style={styles.recordedTagModalContent}
-            contentContainerStyle={styles.recordedTagModalBody}
-            keyboardShouldPersistTaps="handled"
-            keyboardDismissMode="on-drag"
-          >
-            <Text style={styles.modalTitle}>切り取りタグを編集</Text>
-            <Text style={styles.modalSubText}>
-              切り取り位置はそのまま、タグだけを付けなおします。
-            </Text>
-
-            <View style={styles.editTagModalList}>
-              {quickTags.map((tag) => {
-                const isSelected = editingRecordedTags.includes(tag);
-                return (
-                  <TouchableOpacity
-                    key={tag}
-                    style={[
-                      styles.editTagOption,
-                      isSelected && styles.editTagOptionActive,
-                    ]}
-                    onPress={() => toggleEditingRecordedTag(tag)}
-                  >
-                    <Text
-                      style={[
-                        styles.editTagOptionText,
-                        isSelected && styles.editTagOptionTextActive,
-                      ]}
-                    >
-                      {tag}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-
-              {editingRecordedTags
-                .filter((tag) => !registeredTagSet.has(tag))
-                .map((tag) => (
-                  <TouchableOpacity
-                    key={`unregistered_${tag}`}
-                    style={[styles.editTagOption, styles.warningTagOption]}
-                    onPress={() => toggleEditingRecordedTag(tag)}
-                  >
-                    <Text style={styles.warningTagOptionText}>⚠ {tag}</Text>
-                  </TouchableOpacity>
-                ))}
-            </View>
-
-            <View style={styles.customClipSection}>
-              <View style={styles.customClipHeader}>
-                <Text style={styles.customClipTitle}>個別の切り抜き時間</Text>
-                <Switch
-                  value={editingUseCustomClipDuration}
-                  onValueChange={setEditingUseCustomClipDuration}
-                  trackColor={{ false: "#ccc", true: "#80bfff" }}
-                  thumbColor={editingUseCustomClipDuration ? "#0077cc" : "#f4f3f4"}
-                />
-              </View>
-              <Text style={styles.customClipDescription}>
-                OFFの場合は全体設定（前{preSec}秒・後{postSec}秒）を使用します。
-              </Text>
-
-              {editingUseCustomClipDuration && (
-                <View style={styles.customClipInputs}>
-                  <View style={styles.clipSettingField}>
-                    <Text style={styles.clipSettingsText}>前</Text>
-                    <TextInput
-                      style={styles.clipSettingsInput}
-                      keyboardType="number-pad"
-                      value={String(editingPreSec)}
-                      onChangeText={(value) =>
-                        setEditingPreSec(normalizeClipSeconds(value))
-                      }
-                      selectTextOnFocus
-                      inputAccessoryViewID="recordedTagDoneAccessory"
-                    />
-                    <Text style={styles.clipSettingsText}>秒</Text>
-                  </View>
-                  <View style={styles.clipSettingField}>
-                    <Text style={styles.clipSettingsText}>後</Text>
-                    <TextInput
-                      style={styles.clipSettingsInput}
-                      keyboardType="number-pad"
-                      value={String(editingPostSec)}
-                      onChangeText={(value) =>
-                        setEditingPostSec(normalizeClipSeconds(value))
-                      }
-                      selectTextOnFocus
-                      inputAccessoryViewID="recordedTagDoneAccessory"
-                    />
-                    <Text style={styles.clipSettingsText}>秒</Text>
-                  </View>
-                </View>
-              )}
-            </View>
-
-            <TouchableOpacity
-              style={styles.deleteRecordedTagButton}
-              onPress={handleDeleteRecordedTag}
-            >
-              <Text style={styles.deleteRecordedTagButtonText}>
-                この切り抜きを削除
-              </Text>
-            </TouchableOpacity>
-
-            <View style={styles.modalButtonsRow}>
-              <TouchableOpacity
-                style={styles.cancelBtn}
-                onPress={handleCloseRecordedTagEditor}
-              >
-                <Text style={styles.cancelBtnText}>キャンセル</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.addBtn}
-                onPress={handleSaveRecordedTagLabels}
-              >
-                <Text style={styles.addBtnText}>保存</Text>
-              </TouchableOpacity>
-            </View>
-          </ScrollView>
-        </KeyboardAvoidingView>
-        {Platform.OS === "ios" && (
-          <InputAccessoryView nativeID="recordedTagDoneAccessory">
-            <View style={styles.accessoryBar}>
-              <Button onPress={() => Keyboard.dismiss()} title="完了" />
-            </View>
-          </InputAccessoryView>
-        )}
-      </Modal>
+      {editingRecordedTag && canEditVideoTags && (
+        <RecordedTagEditor key={editingRecordedTag.id} tag={editingRecordedTag}
+          options={quickTags} preSec={preSec} postSec={postSec}
+          onClose={() => setEditingRecordedTag(null)} onCommit={commitRecordedTagEdit}
+          onDetachedError={(message) => { if (viewingScreenActive.current && isCurrentRecordedTagScope()) showToast(message); }} />
+      )}
       <Modal
         visible={isAddQuickTagModalVisible && canEditVideoTags}
         transparent={true}
@@ -1886,92 +1618,12 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     maxHeight: "80%",
   },
-  recordedTagModalContent: {
-    width: "85%",
-    maxHeight: "80%",
-    flexGrow: 0,
-    backgroundColor: "#fff",
-    borderRadius: 12,
-  },
-  recordedTagModalBody: {
-    padding: 20,
-  },
   modalTitle: {
     fontSize: 18,
     fontWeight: "bold",
     marginBottom: 15,
     color: "#333",
     textAlign: "center",
-  },
-  modalSubText: {
-    color: "#666",
-    fontSize: 12,
-    lineHeight: 18,
-    marginBottom: 12,
-    textAlign: "center",
-  },
-  editTagModalList: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    marginBottom: 10,
-  },
-  editTagOption: {
-    backgroundColor: "#f0f0f0",
-    borderWidth: 1,
-    borderColor: "#ddd",
-    borderRadius: 18,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    marginRight: 8,
-    marginBottom: 8,
-  },
-  editTagOptionActive: { backgroundColor: "#0077cc", borderColor: "#0077cc" },
-  editTagOptionText: { color: "#333", fontSize: 13, fontWeight: "bold" },
-  editTagOptionTextActive: { color: "#fff" },
-  warningTagOption: { backgroundColor: "#fff4d6", borderColor: "#f1c40f" },
-  warningTagOptionText: { color: "#9a6700", fontSize: 13, fontWeight: "bold" },
-  customClipSection: {
-    backgroundColor: "#f7f9fb",
-    borderWidth: 1,
-    borderColor: "#d9e2ec",
-    borderRadius: 10,
-    padding: 12,
-    marginTop: 4,
-  },
-  customClipHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
-  customClipTitle: { fontSize: 14, color: "#333", fontWeight: "bold" },
-  customClipDescription: {
-    color: "#666",
-    fontSize: 11,
-    lineHeight: 16,
-    marginTop: 6,
-  },
-  customClipInputs: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    justifyContent: "center",
-    marginTop: 12,
-  },
-  deleteRecordedTagButton: {
-    alignSelf: "flex-start",
-    marginTop: 16,
-    paddingVertical: 8,
-    paddingHorizontal: 4,
-  },
-  deleteRecordedTagButtonText: {
-    color: "#c0392b",
-    fontSize: 13,
-    fontWeight: "bold",
-  },
-  modalButtonsRow: {
-    flexDirection: "row",
-    justifyContent: "flex-end",
-    marginTop: 20,
   },
   modalInputField: {
     backgroundColor: "#f9f9f9",
