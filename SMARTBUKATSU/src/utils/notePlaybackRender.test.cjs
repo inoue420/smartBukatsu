@@ -13,6 +13,12 @@ const rateCode = transformSync(fs.readFileSync(path.join(__dirname, "../hooks/us
 const tagSizeCode = transformSync(fs.readFileSync(path.join(__dirname, "../components/VideoTagSize.js"), "utf8"), {
   configFile: false, babelrc: false, plugins: ["@babel/plugin-transform-react-jsx", "@babel/plugin-transform-modules-commonjs"],
 }).code;
+const recordedTagEditorCode = transformSync(fs.readFileSync(path.join(__dirname, "../components/RecordedTagEditor.js"), "utf8"), {
+  configFile: false, babelrc: false, plugins: ["@babel/plugin-transform-react-jsx", "@babel/plugin-transform-modules-commonjs"],
+}).code;
+const orientationCode = transformSync(fs.readFileSync(path.join(__dirname, "../hooks/useVideoFullscreenOrientation.js"), "utf8"), {
+  configFile: false, babelrc: false, plugins: ["@babel/plugin-transform-modules-commonjs"],
+}).code;
 const youtubePackage = path.dirname(require.resolve("react-native-youtube-iframe/package.json"));
 const youtubeCode = transformSync(fs.readFileSync(path.join(youtubePackage, "src/YoutubeIframe.js"), "utf8"), {
   configFile: false, babelrc: false,
@@ -136,7 +142,7 @@ function mountNote(os, overrides = {}) {
   const native = new Proxy({
     StyleSheet: { create: (v) => v, absoluteFillObject: {} }, Platform: { OS: os },
     useWindowDimensions: () => overrides.windowDimensions?.() || ({ width: 390, height: 844 }), Keyboard: { dismiss() {} },
-    Alert: { alert() {} },
+    Alert: { alert() {} }, BackHandler: overrides.backHandler,
   }, { get: (target, name) => target[name] ?? name });
   const modules = {
     react: { __esModule: true, default: react, ...react,
@@ -147,7 +153,7 @@ function mountNote(os, overrides = {}) {
     "expo-clipboard": { getStringAsync: async () => "" },
     "react-native-youtube-iframe": { __esModule: true, default: "YoutubePlayer" },
     "expo-screen-orientation": { unlockAsync: async () => {}, lockAsync: async () => {}, OrientationLock: {}, ...overrides.orientationModule },
-    "@react-navigation/native": { CommonActions: {}, useIsFocused: () => true },
+    "@react-navigation/native": { CommonActions: {}, useIsFocused: () => props.focused ?? true },
     "../services/historyDataService": { subscribeHistoryDocument: overrides.highlightLoader || ((_team, _name, _id, next) => { next(null); return () => {}; }), subscribeProjectsByIds: overrides.referenceLoader || ((_team, _ids, next) => { next([]); return () => {}; }) },
     "../components/HistoryLoadingControls": { __esModule: true, default: "HistoryLoadingControls" },
     "../components/GuideHelpLink": { __esModule: true, default: "GuideHelpLink" },
@@ -156,15 +162,17 @@ function mountNote(os, overrides = {}) {
     "../components/YoutubeUploadPanel": { __esModule: true, default: "YoutubeUploadPanel" },
     "../services/youtubeUploadService": { canUpload: async () => false },
     "../hooks/useVideoViewingRegistration": { useVideoViewingRegistration: (_team, _ids, enabled) => {
-      assert.equal(enabled, overrides.registrationEnabled === true, "registration checks must match the viewing mode");
+      assert.equal(enabled, overrides.registrationEnabled === true && props.focused !== false, "registration checks must match the viewing mode");
       return { status: "loading", byVideo: {}, retry() {} };
     } },
     "../AuthContext": { useAuth: () => ({ user: { uid: "member" }, activeTeamId: "team" }) },
     "../utils/recordedTagPermissions": require("./recordedTagPermissions"),
+    "../utils/recordedTagEditing": require("./recordedTagEditing"),
     "../utils/clipPlaybackTransition": require("./clipPlaybackTransition"),
     "../utils/youtubePlaybackRateBridge": require("./youtubePlaybackRateBridge"),
     "../utils/videoUrl": require("./videoUrl"),
-    "../utils/tacticalNotes": require("./tacticalNotes"), "../services/firestoreService": {},
+    "../utils/tacticalNotes": require("./tacticalNotes"), "../services/firestoreService": { updateProject: overrides.updateProject },
+    "../services/recordedTagService": { saveProjectRecordedTag: overrides.saveProjectRecordedTag },
   };
   const module = { exports: {} };
   const context = { module, exports: module.exports, require: (name) => {
@@ -180,6 +188,12 @@ function mountNote(os, overrides = {}) {
   const tagSizeModule = { exports: {} };
   vm.runInNewContext(tagSizeCode, { ...context, module: tagSizeModule, exports: tagSizeModule.exports });
   modules["../components/VideoTagSize"] = tagSizeModule.exports;
+  const editorModule = { exports: {} };
+  vm.runInNewContext(recordedTagEditorCode, { ...context, module: editorModule, exports: editorModule.exports });
+  modules["../components/RecordedTagEditor"] = editorModule.exports;
+  const orientationModule = { exports: {} };
+  vm.runInNewContext(orientationCode, { ...context, module: orientationModule, exports: orientationModule.exports });
+  modules["../hooks/useVideoFullscreenOrientation"] = orientationModule.exports;
   vm.runInNewContext(screenCode, context);
   const props = { navigation: {}, currentUser: "部員", currentUserUid: "member",
     userProfiles: { member: { uid: "member", role: "member" } },
@@ -192,7 +206,7 @@ function mountNote(os, overrides = {}) {
     while (dirty) {
       assert.ok(++passes <= 12, "screen did not settle: repeated effect/state updates");
       dirty = false; cursor = 0; effects = []; renders++;
-      tree = module.exports.default(props);
+      tree = overrides.editorOnly ? editorModule.exports.default(props) : module.exports.default(props);
       effects.forEach((run) => run());
     }
   };
@@ -433,6 +447,173 @@ function viewingPlaybackFixture(kind) {
     ] }], highlightProjects: [{ id: "view", title: "閲覧用", videoIds: ["video"] }],
   };
 }
+
+for (const os of ["android", "ios"]) {
+  test(`${os}: fullscreen tag editing stays in the viewing screen and handles an empty filter result`, async () => {
+    const writes = [], navigation = [], orientation = [];
+    let dimensions = { width: 390, height: 844 };
+    const fixture = viewingPlaybackFixture("youtube");
+    const project = { ...fixture.projects[0], tagGroupId: "group", tags: [fixture.projects[0].tags[0]] };
+    const screen = mountNote(os, { ...fixture, isAdmin: true, projects: [project],
+      tagGroups: [{ id: "group", tags: ["得点", "守備"] }],
+      windowDimensions: () => dimensions,
+      navigation: { ...fixture.navigation, navigate: (...args) => navigation.push(args) },
+      orientationModule: { OrientationLock: { LANDSCAPE_RIGHT: "right" },
+        lockAsync: async (lock) => orientation.push(lock), unlockAsync: async () => orientation.push("unlock") },
+      saveProjectRecordedTag: async (team, id, tag, edit) => {
+        const tags = require("./recordedTagEditing").applyRecordedTagEdit(project.tags, tag.id, edit);
+        writes.push([team, id, { tags }]);
+        return { status: "saved", tags };
+      },
+      setProjects: (update) => screen.updateProps({ projects: update(screen.props.projects) }),
+    });
+    screen.render();
+    const named = (label) => screen.find((node) => node.props?.accessibilityLabel === label);
+    await named("全画面にする").props.onPress();
+    dimensions = { width: 844, height: 390 };
+    screen.updateProps({}); screen.render();
+    named("プレイリストを表示").props.onPress(); screen.render();
+    screen.find((node) => node.type === "TouchableOpacity" && node.children?.[0]?.children?.[0] === "得点").props.onPress();
+    screen.render();
+    const clip = () => screen.find((node) => node.props?.key === "video_a" && node.type === "TouchableOpacity");
+    const editor = () => screen.find((node) => node.type?.name === "RecordedTagEditor");
+    const player = screen.find((node) => node.type === "YoutubePlayer");
+    clip().props.onLongPress(); screen.render();
+    assert.equal(editor().props.inline, true);
+    assert.equal(editor().props.tag.id, "a");
+    assert.deepEqual(editor().props.options, ["得点", "守備"]);
+    assert.equal(screen.find((node) => node.type === "YoutubePlayer").props.ref, player.props.ref);
+    assert.equal(screen.find((node) => node.type === "YoutubePlayer").props.play, false);
+    editor().props.onClose(); screen.render();
+    assert.equal(editor(), null);
+    assert.ok(named("プレイリストを隠す"));
+    clip().props.onLongPress(); screen.render();
+    assert.equal(await editor().props.onCommit({ label: "守備", useCustomClipDuration: false }), "saved");
+    screen.render();
+    assert.equal(editor(), null);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0][0], "team");
+    assert.equal(writes[0][2].tags[0].label, "守備");
+    assert.equal(writes[0][2].tags[0].preSeconds, undefined);
+    assert.equal(clip(), null);
+    assert.ok(named("全画面を閉じる"));
+    assert.deepEqual(navigation, []);
+    assert.deepEqual(orientation, ["unlock", "right"]);
+    screen.unmount();
+  });
+}
+
+test("portrait tag editing still opens video detail, and a revoked permission prevents a fullscreen save", async () => {
+  const fixture = viewingPlaybackFixture("youtube"), navigation = [], writes = [];
+  let dimensions = { width: 390, height: 844 };
+  const screen = mountNote("ios", { ...fixture, isAdmin: true, windowDimensions: () => dimensions,
+    navigation: { ...fixture.navigation, navigate: (...args) => navigation.push(args) },
+    saveProjectRecordedTag: async (...args) => writes.push(args),
+  });
+  const card = () => screen.find((node) => node.type === "TouchableOpacity" && node.props?.key === "video_a");
+  screen.render(); card().props.onLongPress(); screen.render();
+  assert.equal(navigation[0][0], "ProjectDetail");
+  assert.equal(navigation[0][1].editRecordedTagId, "a");
+  dimensions = { width: 844, height: 390 };
+  screen.updateProps({}); screen.render();
+  card().props.onPress(); screen.render();
+  card().props.onLongPress(); screen.render();
+  screen.updateProps({ isAdmin: false }); screen.render();
+  const editor = screen.find((node) => node.type?.name === "RecordedTagEditor");
+  assert.equal(card().props.onLongPress, undefined);
+  assert.equal(await editor.props.onCommit({ label: "守備" }), "unavailable");
+  assert.deepEqual(writes, []);
+  screen.unmount();
+});
+
+test("fullscreen editor preserves the draft on save failure and handles Android Back inline", async () => {
+  let back, closed = 0, succeed = false;
+  const edits = [];
+  const screen = mountNote("android", { editorOnly: true, inline: true,
+    tag: { label: "得点" }, options: ["得点", "守備"], preSec: 5, postSec: 3,
+    backHandler: { addEventListener: (_event, handler) => { back = handler; return { remove() {} }; } },
+    onClose: () => { closed++; },
+    onCommit: async (edit) => { edits.push(edit); if (!succeed) throw Error("offline"); return "saved"; },
+  });
+  const button = (label) => screen.find((node) => node.type === "TouchableOpacity" && node.children[0]?.children[0] === label);
+  screen.render();
+  assert.ok(byTestId(screen, "fullscreen-recorded-tag-editor"));
+  assert.equal(screen.find((node) => node.type === "Modal"), null);
+  button("守備").props.onPress(); screen.render();
+  await button("保存").props.onPress(); screen.render();
+  assert.ok(screen.find((node) => node.props?.accessibilityRole === "alert"));
+  assert.equal(button("守備").props.accessibilityState.checked, true);
+  succeed = true;
+  await button("保存").props.onPress(); screen.render();
+  assert.equal(edits.length, 2);
+  assert.equal(edits[1].label, "得点 + 守備");
+  assert.equal(back(), true);
+  assert.equal(closed, 1);
+  screen.unmount();
+});
+
+test("the fullscreen editor can close while a save is pending without resubmitting it", async () => {
+  let back, reject, saves = 0, closed = 0;
+  const errors = [];
+  const screen = mountNote("android", { editorOnly: true, inline: true,
+    tag: { label: "得点" }, options: ["得点"], preSec: 5, postSec: 3,
+    backHandler: { addEventListener: (_event, handler) => { back = handler; return { remove() {} }; } },
+    onClose: () => { closed++; }, onDetachedError: (message) => errors.push(message),
+    onCommit: () => { saves++; return new Promise((_resolve, fail) => { reject = fail; }); },
+  });
+  screen.render();
+  const button = (label) => screen.find((node) => node.type === "TouchableOpacity" && node.children[0]?.children[0] === label);
+  const save = button("保存").props.onPress;
+  const pending = save();
+  await save(); screen.render();
+  assert.ok(button("閉じる"));
+  assert.equal(button("保存"), null);
+  assert.equal(back(), true);
+  assert.equal(closed, 1);
+  assert.equal(saves, 1);
+  reject(new Error("offline")); await pending;
+  assert.match(errors[0], /タグを更新できませんでした/);
+  screen.unmount();
+});
+
+test("reentering fullscreen or leaving video viewing cancels the old orientation unlock", async () => {
+  const calls = [];
+  let dimensions = { width: 844, height: 390 }, finishLock;
+  const screen = mountNote("ios", { ...viewingPlaybackFixture("youtube"), windowDimensions: () => dimensions,
+    orientationModule: { OrientationLock: { LANDSCAPE_RIGHT: "right", PORTRAIT_UP: "up" },
+      lockAsync: async (lock) => { calls.push(lock); if (lock === "up") await new Promise((resolve) => { finishLock = resolve; }); },
+      unlockAsync: async () => calls.push("unlock") },
+  });
+  const named = (label) => screen.find((node) => node.props?.accessibilityLabel === label);
+  const setLandscape = (landscape) => {
+    dimensions = landscape ? { width: 844, height: 390 } : { width: 390, height: 844 };
+    screen.updateProps({}); screen.render();
+  };
+  screen.render();
+  const firstClose = named("全画面を閉じる").props.onPress();
+  finishLock(); await firstClose;
+  const scheduled = () => [...screen.timeouts.values()].find((timer) => timer.delay === 2000);
+  const staleTimer = scheduled();
+  assert.ok(staleTimer);
+  setLandscape(false);
+  await named("全画面にする").props.onPress();
+  assert.equal(scheduled(), undefined);
+  staleTimer.fn();
+  setLandscape(true);
+  const secondClose = named("全画面を閉じる").props.onPress();
+  setLandscape(false);
+  await named("全画面にする").props.onPress();
+  finishLock(); await secondClose;
+  assert.equal(scheduled(), undefined);
+  setLandscape(true);
+  const thirdClose = named("全画面を閉じる").props.onPress();
+  finishLock(); await thirdClose;
+  assert.ok(scheduled());
+  screen.updateProps({ focused: false }); screen.render();
+  assert.equal(scheduled(), undefined);
+  assert.deepEqual(calls, ["unlock", "up", "right", "up", "right", "up"]);
+  screen.unmount();
+});
 
 for (const os of ["android", "ios"]) {
   test(`${os}: changing tag size keeps the viewing filter and current clip`, async () => {
