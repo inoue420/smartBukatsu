@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { transformSync } = require("@babel/core");
+const { parse } = require("@babel/parser");
 const backend = require("../../functions/notificationCore");
 
 function load(file, dependencies = {}) {
@@ -20,6 +21,70 @@ function load(file, dependencies = {}) {
 }
 const client = load("../notifications/notificationConfig.js");
 const plain = value => JSON.parse(JSON.stringify(value));
+
+test("tactical notification targets keep only the trusted team and question or reply IDs", () => {
+  const conversationId = "a".repeat(64), replyId = "b".repeat(64);
+  const target = (params, overrides = {}) => client.tacticalConversationNotificationTarget({
+    category: "tacticalConversation", teamId: "target-team", target: { screen: "TacticalConversations", params }, ...overrides,
+  });
+  assert.deepEqual(plain(target({ conversationId, teamId: "untrusted" })), {
+    screen: "TacticalConversations", params: { teamId: "target-team", conversationId, question: true },
+  });
+  assert.deepEqual(plain(target({ conversationId, replyId, question: true, text: "ignored" })), {
+    screen: "TacticalConversations", params: { teamId: "target-team", conversationId, replyId },
+  });
+  assert.equal(target({ conversationId, replyId: "out/of/scope" }), null);
+  assert.equal(target({ conversationId }, { teamId: "../wrong-team" }), null);
+  assert.equal(target({ conversationId }, { target: { screen: "Settings", params: { conversationId } } }), null);
+  assert.equal(client.getNotificationCategory("tacticalConversation").label, "戦術ノートの質問・回答");
+  const preferences = client.normalizeNotificationPreferences({ masterEnabled: true, categories: { tacticalConversation: false } });
+  assert.equal(client.isNotificationVisible(preferences, { category: "tacticalConversation", teamId: "target-team" }), false);
+  assert.equal(backend.shouldSendPush(preferences, "tacticalConversation", "target-team"), false);
+});
+
+test("a tactical notification waits for the target team and navigator before opening the reply", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../../App.js"), "utf8");
+  const ast = parse(source, { sourceType: "module", plugins: ["jsx"] });
+  const app = ast.program.body.find((node) => node.id?.name === "AppContent");
+  const effects = app.body.body.map((node) => node.expression)
+    .filter((node) => node?.callee?.name === "useEffect").map((node) => node.arguments[0]);
+  const effect = effects.find((node) => source.slice(node.start, node.end).includes("!pendingTacticalNotification"));
+  const handler = effects.find((node) => source.slice(node.start, node.end).includes("setNavigationHandler(async"));
+  assert.ok(handler); assert.ok(effect);
+  const calls = [], timers = [];
+  let notificationHandler, pending;
+  const tacticalNotificationContext = { current: { uid: "viewer", teamId: "initial-team", authorized: true, canSelectTeam: true,
+    selectTeam: async (teamId) => { calls.push(["select", teamId]); } } };
+  const context = vm.createContext({ user: { uid: "viewer" }, authLoading: false,
+    activeTeamId: "initial-team", selectTeam() {},
+    setNavigationHandler: (callback) => { notificationHandler = callback; return () => {}; },
+    tacticalConversationNotificationTarget: client.tacticalConversationNotificationTarget, tacticalNotificationContext,
+    setPendingTacticalNotification: (update) => { pending = typeof update === "function" ? update(pending) : update; },
+    notificationNavigationRef: { current: false }, navigationRef: { isReady: () => false,
+      getRootState: () => ({ routeNames: ["TacticalConversations"] }), dispatch: (action) => { calls.push(["open", plain(action)]); } },
+    StackActions: { push: (screen, params) => ({ screen, params }) },
+    setTimeout: (callback) => { timers.push(callback); return timers.length; }, clearTimeout() {},
+    Alert: { alert: (...args) => calls.push(["alert", ...args]) },
+  });
+  const run = (node) => vm.runInContext(`(${source.slice(node.start, node.end)})()`, context);
+  const conversationId = "a".repeat(64), replyId = "b".repeat(64);
+  const cleanupHandler = run(handler);
+  await notificationHandler({ category: "tacticalConversation", teamId: "target-team",
+    target: { screen: "TacticalConversations", params: { conversationId, replyId } } });
+  context.pendingTacticalNotification = pending;
+  const cleanup = run(effect);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [["select", "target-team"]]);
+  tacticalNotificationContext.current.teamId = "target-team";
+  await timers.shift()();
+  assert.deepEqual(calls, [["select", "target-team"]]);
+  context.navigationRef.isReady = () => true;
+  await timers.shift()();
+  assert.deepEqual(calls[1], ["open", { screen: "TacticalConversations", params: { teamId: "target-team", conversationId, replyId } }]);
+  assert.equal(context.notificationNavigationRef.current, true);
+  assert.equal(pending, null);
+  cleanup(); cleanupHandler();
+});
 
 test("master/category/team OFF hide history without modifying it; re-ON restores it", () => {
   const history = [{ id: "notice", category: "notice", teamId: "a" },

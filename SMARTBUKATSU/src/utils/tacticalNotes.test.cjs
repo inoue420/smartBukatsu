@@ -217,4 +217,19 @@ test("picker confirmation targets the originating note and rejects newly private
   run();
   assert.deepEqual(calls, ["alert"]);
   assert.equal(context.noteSelection.length, 1);
+
+  calls.length = 0;
+  context.notePicker = { returnKey: "conversation-route", purpose: "conversation" };
+  context.noteSelection = context.noteSelection.map((clip) => ({ ...clip, viewingProjectId: "review-a" }));
+  run();
+  const result = calls[1].payload.params.noteAttachmentResult;
+  assert.equal(calls[1].source, "conversation-route");
+  assert.equal(result.purpose, "conversation");
+  assert.equal(result.clips[0].viewingProjectId, "review-a");
+
+  calls.length = 0;
+  projects[0].participants = "coach";
+  run();
+  assert.deepEqual(calls, ["alert"]);
+  assert.equal(context.noteSelection.length, 0);
 });

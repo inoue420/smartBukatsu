@@ -37,6 +37,9 @@ function harness(options = {}) {
       get parent() { return location.includes("/") ? reference(location.slice(0, location.lastIndexOf("/"))) : null; },
       doc: (id) => reference(`${location}/${id}`),
       collection: (name) => reference(`${location}/${name}`),
+      async set(data, config) {
+        documents.set(location, config?.merge ? { ...documents.get(location), ...data } : data);
+      },
       where: (field, operator, value) => reference(location, [...filters, { field, operator, value }], max),
       limit: (limit) => reference(location, filters, limit),
       async get() {
@@ -51,6 +54,7 @@ function harness(options = {}) {
   }
   const firestore = {
     collection: reference,
+    getAll: (...args) => Promise.all(args.filter((ref) => ref.path).map((ref) => ref.get())),
     runTransaction(callback) {
       const result = transactionQueue.then(async () => {
         const operations = [];
@@ -58,6 +62,10 @@ function harness(options = {}) {
           get: async (ref) => {
             assert.equal(operations.length, 0, "Firestore reads must precede writes");
             return ref.get();
+          },
+          getAll: (...args) => {
+            assert.equal(operations.length, 0, "Firestore reads must precede writes");
+            return firestore.getAll(...args);
           },
           create: (ref, data) => operations.push({ action: "create", ref, data }),
           set: (ref, data, config) => operations.push({ action: "set", ref, data, config }),
@@ -431,4 +439,95 @@ test("push badge excludes disabled categories, disabled teams and retired remind
   assert.equal(h.requests[0][0].badge, 2);
   assert.equal(h.notifications().length, 5);
   assert.equal(h.documents.get("users/member0/notificationState/summary").unreadTotal, 5);
+});
+
+function tacticalEvents(h) {
+  const conversationId = "a".repeat(64), replyId = "b".repeat(64);
+  const path = `teams/team/tacticalConversations/${conversationId}`;
+  const thread = { authorUid: "member0", recipientUid: "teacher", kind: "teacher", description: "Synthetic private question" };
+  const reply = { senderUid: "teacher", sequence: 2, text: "Synthetic private reply" };
+  h.seedUser("teacher", "admin");
+  h.documents.set(path, thread);
+  h.documents.set(`${path}/tacticalConversationReplies/${replyId}`, reply);
+  function send(kind, id = "event-1") {
+    return h.exportedFunctions.handleTacticalConversationCreated({ id,
+      params: { teamId: "team", conversationId, ...(kind === "reply" ? { replyId } : {}) },
+      data: { data: () => kind === "reply" ? reply : thread },
+    });
+  }
+  return { send, conversationId, replyId, path };
+}
+
+test("tactical notifications reach only the other participant, contain no private text, and deduplicate redelivery", async () => {
+  const h = harness({ count: 2 });
+  const { send, conversationId, replyId } = tacticalEvents(h);
+  await Promise.all([send("question"), send("question", "different-event-id")]);
+  await Promise.all([send("reply"), send("reply", "different-reply-event-id")]);
+  assert.equal(h.notifications().length, 2);
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual(h.requests.map(([message]) => message.to), [tokenFor("teacher"), tokenFor("member0")]);
+  const notifications = h.notifications().map((entry) => entry[1]);
+  assert.deepEqual(notifications.map(({ target }) => target), [
+    { screen: "TacticalConversations", params: { conversationId, question: true } },
+    { screen: "TacticalConversations", params: { conversationId, replyId } },
+  ]);
+  for (const [index, [push]] of h.requests.entries()) {
+    assert.equal(push.data.category, "tacticalConversation");
+    assert.equal(push.data.screen, "TacticalConversations");
+    assert.deepEqual(JSON.parse(push.data.targetParams), notifications[index].target.params);
+  }
+  assert.doesNotMatch(JSON.stringify([notifications, h.requests]), /Synthetic private/);
+  for (const viewer of ["teacher", "member0"]) {
+    assert.equal(h.documents.get(`users/${viewer}/notificationState/summary`).unreadBuckets['["tacticalConversation","team"]'], 1);
+  }
+});
+
+test("tactical notification preference disables push and survives a save by an older client", async () => {
+  const h = harness({ count: 1 });
+  const { send } = tacticalEvents(h);
+  const save = (preferences) => h.exportedFunctions.updateNotificationPreferences({ auth: { uid: "teacher" }, data: { preferences } });
+  await save({ masterEnabled: true, categories: { tacticalConversation: false } });
+  const olderSave = await save({ masterEnabled: true, categories: { notice: false } });
+  assert.equal(olderSave.preferences.categories.tacticalConversation, false);
+  assert.equal(olderSave.preferences.categories.notice, false);
+  await send("question");
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.notifications().length, 1);
+  assert.equal(h.notifications()[0][1].category, "tacticalConversation");
+});
+
+test("tactical delivery retries token preparation without recreating the notification or duplicating a push", async () => {
+  const options = { count: 1, failPreparationUid: "teacher" };
+  const h = harness(options);
+  const { send } = tacticalEvents(h);
+  await assert.rejects(send("question"), /preparation failure/);
+  assert.equal(h.notifications().length, 1);
+  assert.equal(h.requests.length, 0);
+  options.failPreparationUid = null;
+  await Promise.all([send("question"), send("question")]);
+  await send("question");
+  assert.equal(h.notifications().length, 1);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.documents.get("users/teacher/notificationState/summary").unreadTotal, 1);
+});
+
+test("delayed tactical events do not notify after removal, blocking, or deletion of the source conversation", async () => {
+  const cases = [
+    ["teams/team/members/teacher", null, "question"],
+    ["teams/team/members/member0", { role: "alumni" }, "reply"],
+    ["users/member0", { blockedUserUids: ["teacher"] }, "question"],
+    ["users/teacher", { blockedUserUids: ["member0"] }, "question"],
+    ["teams/team", null, "reply"],
+    [`teams/team/tacticalConversations/${"a".repeat(64)}`, null, "question"],
+    [`teams/team/tacticalConversations/${"a".repeat(64)}/tacticalConversationReplies/${"b".repeat(64)}`, null, "reply"],
+  ];
+  for (const [path, value, kind] of cases) {
+    const h = harness({ count: 1 });
+    const { send } = tacticalEvents(h);
+    if (value) h.documents.set(path, value);
+    else h.documents.delete(path);
+    await send(kind);
+    assert.equal(h.requests.length, 0, path);
+    assert.equal(h.notifications().length, 0, path);
+  }
 });

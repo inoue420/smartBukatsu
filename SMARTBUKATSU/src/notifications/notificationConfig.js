@@ -14,6 +14,11 @@ export const NOTIFICATION_CATEGORIES = {
     description: "日誌のコメントとやり取り",
     icon: "📝",
   },
+  tacticalConversation: {
+    label: "戦術ノートの質問・回答",
+    description: "自分宛ての動画の質問と会話への返信",
+    icon: "💬",
+  },
   workspaceReply: {
     label: "共有投稿への返信",
     description: "自分の投稿に届いた返信",
@@ -83,6 +88,18 @@ export function getNotificationCategory(category) {
   return (
     NOTIFICATION_CATEGORIES[category] || NOTIFICATION_CATEGORIES.system
   );
+}
+
+export function tacticalConversationNotificationTarget(notification) {
+  if (notification?.category !== "tacticalConversation" || notification.target?.screen !== "TacticalConversations") return null;
+  const { teamId } = notification;
+  const { conversationId, replyId } = notification.target.params || {};
+  const messageId = /^[a-f0-9]{64}$/;
+  if (typeof teamId !== "string" || !teamId.trim() || teamId.length > 200 || teamId.includes("/") ||
+      teamId === "." || teamId === ".." || /^__.*__$/.test(teamId) ||
+      typeof conversationId !== "string" || !messageId.test(conversationId) ||
+      (replyId !== undefined && (typeof replyId !== "string" || !messageId.test(replyId)))) return null;
+  return { screen: "TacticalConversations", params: { teamId, conversationId, ...(replyId ? { replyId } : { question: true }) } };
 }
 
 export function isNotificationVisible(preferences, notification = {}) {
