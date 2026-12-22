@@ -2,6 +2,7 @@ const NOTIFICATION_CATEGORIES = Object.freeze({
   NOTICE: "notice",
   SCHEDULE: "schedule",
   DIARY_REPLY: "diaryReply",
+  TACTICAL_CONVERSATION: "tacticalConversation",
   WORKSPACE_REPLY: "workspaceReply",
   WORKSPACE_POST: "workspacePost",
   MENTION: "mention",

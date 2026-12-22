@@ -4,7 +4,7 @@ const logger = require("firebase-functions/logger");
 const { getFirestore, Timestamp } = require("firebase-admin/firestore");
 const { createHash } = require("node:crypto");
 const { audienceForChannel, channelDisplayName } = require("./workspaceAudience");
-const { ACTIVE_MEMBER_QUERY_ROLES } = require("./membershipCore");
+const { ACTIVE_MEMBER_ROLES, ACTIVE_MEMBER_QUERY_ROLES } = require("./membershipCore");
 const {
   NOTIFICATION_CATEGORIES,
   DEFAULT_CATEGORY_PREFERENCES,
@@ -33,6 +33,7 @@ const EXPO_PUSH_TIMEOUT_MS = 10000;
 const EXPO_PUSH_BATCH_INTERVAL_MS = 200;
 const EXPO_PUSH_SEND_BUDGET_MS = 30000;
 const STAFF_NOTIFICATION_ROLES = new Set(["owner", "admin", "staff"]);
+const TACTICAL_CONVERSATION_ROLES = new Set(ACTIVE_MEMBER_ROLES.filter((role) => role !== "guardian"));
 
 function requireAuthenticatedUid(request) {
   const uid = request.auth?.uid;
@@ -364,7 +365,7 @@ const ensureNotificationSummary = onCall(
   },
 );
 
-async function createNotificationForUser(uid, payload, { validate, report = false, allowLegacySummary = false } = {}) {
+async function createNotificationForUser(uid, payload, { validate, recipientRoles, resumePush = false, report = false, allowLegacySummary = false } = {}) {
   if (payload.category === "scheduleReminder") return [];
   const notificationId = safeDocumentId(payload.id);
   const userRef = firestore.collection("users").doc(uid);
@@ -387,6 +388,7 @@ async function createNotificationForUser(uid, payload, { validate, report = fals
     expiresAt: Timestamp.fromMillis(now.toMillis() + NOTIFICATION_RETENTION_MS),
     readAt: null,
     dismissedAt: null,
+    ...(resumePush ? { tacticalPushClaimedAt: null } : {}),
   };
 
   const transactionResult = await firestore.runTransaction(async (transaction) => {
@@ -414,32 +416,34 @@ async function createNotificationForUser(uid, payload, { validate, report = fals
           .collection("members")
           .doc(uid),
       );
-      if (!membershipSnapshot.exists) {
+      if (!membershipSnapshot.exists || (recipientRoles && !recipientRoles.has(membershipSnapshot.data()?.role))) {
         return { created: false, unreadTotal: 0 };
       }
     }
     const existingSnapshot = await transaction.get(notificationRef);
-    if (existingSnapshot.exists) return { created: false, unreadTotal: 0 };
+    if (existingSnapshot.exists && (!resumePush || existingSnapshot.data().tacticalPushClaimedAt !== null)) {
+      return { preparePush: false };
+    }
 
     const summarySnapshot = await transaction.get(summaryRef);
     const summaryData = await readNotificationSummary(transaction, userRef, summarySnapshot, report && !allowLegacySummary ? 250 : 0);
     const preferencesSnapshot = await transaction.get(preferencesRef);
     const preferences = preferencesSnapshot.data() || {};
-    const nextSummary = adjustUnreadSummary(summaryData, notification, 1);
+    const nextSummary = existingSnapshot.exists ? summaryData : adjustUnreadSummary(summaryData, notification, 1);
 
-    transaction.create(notificationRef, notification);
-    transaction.set(
-      summaryRef,
-      { ...nextSummary, updatedAt: now },
-    );
+    if (!existingSnapshot.exists) {
+      transaction.create(notificationRef, notification);
+      transaction.set(summaryRef, { ...nextSummary, updatedAt: now });
+    }
     return {
-      created: true,
+      created: !existingSnapshot.exists,
+      preparePush: true,
       unreadTotal: getVisibleUnreadSummary(nextSummary, preferences).unreadTotal,
       preferences,
     };
   });
 
-  if (!transactionResult.created) return report ? { created: false, entries: [] } : [];
+  if (!transactionResult.preparePush) return report ? { created: false, entries: [] } : [];
   let entries;
   try {
     entries = await collectExpoPushForUser({ uid, notification,
@@ -447,6 +451,17 @@ async function createNotificationForUser(uid, payload, { validate, report = fals
   } catch (error) {
     if (report) return { created: true, entries: [], preferences: transactionResult.preferences, preparationFailed: true };
     throw error;
+  }
+  if (resumePush) {
+    // Preparation failures leave the notification unclaimed. Claim before calling Expo
+    // so concurrent deliveries and ambiguous transport failures do not replay a push.
+    const claimed = await firestore.runTransaction(async (transaction) => {
+      const current = (await transaction.get(notificationRef)).data();
+      if (current?.tacticalPushClaimedAt !== null) return false;
+      transaction.set(notificationRef, { tacticalPushClaimedAt: Timestamp.now() }, { merge: true });
+      return true;
+    });
+    if (!claimed) return [];
   }
   return report ? { created: true, entries, preferences: transactionResult.preferences } : entries;
 }
@@ -830,6 +845,50 @@ const handleDailyReportWritten = async (event) => {
     }
 };
 
+async function handleTacticalConversationCreated(event) {
+  const { teamId, conversationId, replyId } = event.params;
+  const created = event.data?.data();
+  if (!created) return;
+  const team = firestore.collection("teams").doc(teamId);
+  const conversation = team.collection("tacticalConversations").doc(conversationId);
+  const reply = replyId ? conversation.collection("tacticalConversationReplies").doc(replyId) : null;
+  const participants = reply ? (await firestore.getAll(conversation, { fieldMask: ["authorUid", "recipientUid"] }))[0].data() : created;
+  if (!participants) return;
+  const { authorUid, recipientUid: otherUid } = participants;
+  const senderUid = reply ? created.senderUid : authorUid;
+  if (!authorUid || !otherUid || authorUid === otherUid || (senderUid !== authorUid && senderUid !== otherUid)) return;
+  const recipientUid = senderUid === authorUid ? otherUid : authorUid;
+  const senderMember = team.collection("members").doc(senderUid);
+  const senderUser = firestore.collection("users").doc(senderUid);
+  // Both independently retried trigger invocations and duplicate events use the same document ID.
+  const key = createHash("sha256").update(JSON.stringify([teamId, conversationId, replyId || null])).digest("hex");
+  const entries = await createNotificationForUser(recipientUid, {
+    id: `tactical_${key}`,
+    category: NOTIFICATION_CATEGORIES.TACTICAL_CONVERSATION,
+    teamId,
+    actorUid: senderUid,
+    title: reply ? "戦術ノートの会話に返信が届きました" : "戦術ノートに動画の質問が届きました",
+    body: "「動画で質問」から確認できます。",
+    target: notificationTarget("TacticalConversations", reply ? { conversationId, replyId } : { conversationId, question: true }),
+  }, {
+    resumePush: true,
+    recipientRoles: TACTICAL_CONVERSATION_ROLES,
+    validate: async (transaction) => {
+      const [teamDoc, current, member, sender, message] = await transaction.getAll(
+        team, conversation, senderMember, senderUser, ...(reply ? [reply] : []),
+        { fieldMask: ["authorUid", "recipientUid", "role", "blockedUserUids", "senderUid", "accountRemoved"] },
+      );
+      const thread = current.data();
+      const blocked = sender.data()?.blockedUserUids;
+      return teamDoc.exists && thread?.authorUid === authorUid && thread.recipientUid === otherUid && !thread.accountRemoved &&
+        TACTICAL_CONVERSATION_ROLES.has(member.data()?.role) &&
+        (!Array.isArray(blocked) || !blocked.includes(recipientUid)) &&
+        (!reply || message?.data()?.senderUid === senderUid);
+    },
+  });
+  await sendExpoPushBatches(entries);
+}
+
 function getJstDateString(date) {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Tokyo",
@@ -1013,14 +1072,23 @@ const updateNotificationPreferences = onCall(
   { region: REGION, timeoutSeconds: 15, memory: "256MiB" },
   async (request) => {
     const uid = requireAuthenticatedUid(request);
-    const preferences = normalizePreferences(request.data?.preferences || {});
-    await firestore
-      .collection("users")
-      .doc(uid)
-      .collection("notificationPreferences")
-      .doc("default")
-      .set({ ...preferences, updatedAt: Timestamp.now() }, { merge: true });
-    return { preferences };
+    const input = request.data?.preferences || {};
+    const preferences = normalizePreferences(input);
+    const ref = firestore.collection("users").doc(uid).collection("notificationPreferences").doc("default");
+    const tacticalCategory = NOTIFICATION_CATEGORIES.TACTICAL_CONVERSATION;
+    const updatedAt = Timestamp.now();
+    if (typeof input.categories?.[tacticalCategory] === "boolean") {
+      await ref.set({ ...preferences, updatedAt }, { merge: true });
+      return { preferences };
+    }
+    // Older clients send their complete list of categories without this setting.
+    return firestore.runTransaction(async (transaction) => {
+      const prior = (await transaction.get(ref)).data()?.categories?.[tacticalCategory];
+      const merged = { ...preferences, categories: { ...preferences.categories,
+        [tacticalCategory]: typeof prior === "boolean" ? prior : true } };
+      transaction.set(ref, { ...merged, updatedAt }, { merge: true });
+      return { preferences: merged };
+    });
   },
 );
 
@@ -1088,6 +1156,7 @@ module.exports = {
   notifyClubEventWritten,
   notifyWorkspacePostWritten,
   handleDailyReportWritten,
+  handleTacticalConversationCreated,
   registerPushToken,
   unregisterPushToken,
   updateNotificationPreferences,

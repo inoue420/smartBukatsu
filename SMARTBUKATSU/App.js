@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   NavigationContainer,
+  StackActions,
   useNavigationContainerRef,
 } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
@@ -56,6 +57,7 @@ import SettingsScreen from "./src/screens/SettingsScreen";
 import DiaryScreen from "./src/screens/DiaryScreen";
 import ProjectListScreen from "./src/screens/ProjectListScreen";
 import TacticalNotesScreen from "./src/screens/TacticalNotesScreen";
+import TacticalConversationsScreen from "./src/screens/TacticalConversationsScreen";
 import ProjectDetailScreen from "./src/screens/ProjectDetailScreen";
 import TagGroupEditScreen from "./src/screens/TagGroupEditScreen";
 import CalendarScreen from "./src/screens/CalendarScreen";
@@ -66,6 +68,7 @@ import OperatorGuidanceScreen from "./src/screens/OperatorGuidanceScreen";
 import OperatorGuidanceInboxScreen from "./src/screens/OperatorGuidanceInboxScreen";
 import OperatorGuidanceConversationScreen from "./src/screens/OperatorGuidanceConversationScreen";
 import { guidanceConversationTarget } from "./src/services/operatorGuidanceService";
+import { tacticalConversationNotificationTarget } from "./src/notifications/notificationConfig";
 
 LogBox.ignoreLogs(["[expo-av]"]);
 const Stack = createNativeStackNavigator();
@@ -82,6 +85,8 @@ function AppContent() {
   const navigationTransitions = useRef(null);
   const routeVisitRef = useRef({ at: Date.now(), version: 0 });
   const notificationNavigationRef = useRef(false);
+  const tacticalNotificationContext = useRef(null);
+  const [pendingTacticalNotification, setPendingTacticalNotification] = useState(null);
   const { cancelInterstitial, setInterstitialBlocked, recordScreenTransition, showAfterDiarySubmission } =
     useAds();
   if (!navigationTransitions.current) navigationTransitions.current = createNavigationTransitionGate(
@@ -142,6 +147,7 @@ function AppContent() {
     DEFAULT_ABSENCE_DETAILS_VISIBLE,
   );
   const [dailyReportCommentSettings, setDailyReportCommentSettings] = useState(null);
+  const [tacticalPlayerSettings, setTacticalPlayerSettings] = useState(null);
   const [calendarSettings, setCalendarSettings] = useState(null);
   const [isOffline, setIsOffline] = useState(false);
   const [posts, setPosts] = useState([]);
@@ -162,6 +168,10 @@ function AppContent() {
   const separateReads = Boolean(optimize && loadingState?.separateReads);
   const readStateAvailable = Boolean(loadingStateResolved && loadingState.schemaVersion === 1);
   const authorized = Boolean(user && activeTeamId && !emailVerificationPending && !activeTeamMembershipPending);
+  tacticalNotificationContext.current = {
+    uid: user?.uid, teamId: activeTeamId, authorized, selectTeam, isTeamSwitching, cancelInterstitial,
+    canSelectTeam: invitationReady && !pendingInvitation && !emailVerificationPending && !registrationProfile && !activeTeamMembershipPending,
+  };
   // A selection belongs to one team/account visit. Do not clear a child's
   // selection in a parent effect, which runs after the child's mount effects.
   const workspaceScope = useMemo(() => ({}), [activeTeamId, user?.uid, authorized]);
@@ -186,6 +196,9 @@ function AppContent() {
     dailyReportCommentSettings?.uid === user?.uid);
   const dailyReportCommentsEnabled = dailyReportCommentSettingsReady &&
     dailyReportCommentSettings.enabled === true;
+  const tacticalPlayerSettingsReady = Boolean(authorized && tacticalPlayerSettings?.teamId === activeTeamId &&
+    tacticalPlayerSettings?.uid === user?.uid);
+  const tacticalPlayerConversationsEnabled = tacticalPlayerSettingsReady && tacticalPlayerSettings.enabled;
   const calendarSettingsReady = Boolean(authorized &&
     calendarSettings?.teamId === activeTeamId && calendarSettings?.uid === user?.uid);
   const calendarWeekStartsOnMonday = calendarSettingsReady && calendarSettings.mondayStart === true;
@@ -302,6 +315,11 @@ function AppContent() {
         openConversation();
         return;
       }
+      if (notification?.category === "tacticalConversation") {
+        const target = tacticalConversationNotificationTarget(notification);
+        if (target) setPendingTacticalNotification({ target, uid: user?.uid });
+        return;
+      }
       notificationNavigationRef.current = true;
       cancelInterstitial?.();
       const requestedScreen = notification?.target?.screen || "WorkspaceHome";
@@ -334,6 +352,46 @@ function AppContent() {
     return () => { active = false; clearTimeout(guidanceTimer); removeHandler(); };
   }, [activeTeamId, navigationRef, selectTeam, setNavigationHandler, user?.uid]);
 
+  useEffect(() => {
+    if (!pendingTacticalNotification || !user?.uid || authLoading) return undefined;
+    const { target, uid: queuedUid } = pendingTacticalNotification;
+    const uid = user.uid;
+    const finish = () => setPendingTacticalNotification((pending) => pending === pendingTacticalNotification ? null : pending);
+    if (queuedUid && queuedUid !== uid) { finish(); return undefined; }
+    let active = true, timer, attempts = 0, requestedTeam = false;
+    const current = () => active && tacticalNotificationContext.current.uid === uid;
+    const open = async () => {
+      if (!current()) return;
+      try {
+        const context = tacticalNotificationContext.current;
+        if (context.canSelectTeam && !context.isTeamSwitching && context.teamId !== target.params.teamId && !requestedTeam) {
+          requestedTeam = true;
+          await context.selectTeam(target.params.teamId);
+          if (!current()) return;
+        }
+        const next = tacticalNotificationContext.current;
+        if (next.authorized && !next.isTeamSwitching && next.teamId === target.params.teamId && navigationRef.isReady() &&
+            navigationRef.getRootState()?.routeNames?.includes(target.screen)) {
+          notificationNavigationRef.current = true;
+          next.cancelInterstitial?.();
+          navigationRef.dispatch(StackActions.push(target.screen, target.params));
+          finish();
+        } else if (++attempts < 50) {
+          timer = setTimeout(open, 100);
+        } else {
+          throw new Error("対象のチームや会話を確認してください。");
+        }
+      } catch (error) {
+        if (current()) {
+          finish();
+          Alert.alert("通知を開けませんでした", error?.message || "対象チームへの切り替えを確認してください。");
+        }
+      }
+    };
+    open();
+    return () => { active = false; clearTimeout(timer); };
+  }, [pendingTacticalNotification, navigationRef, user?.uid, authLoading]);
+
   // Basic team information does not depend on the history optimization gate.
   useEffect(() => {
     setTeamScope({ teamId: activeTeamId, uid: user?.uid });
@@ -348,6 +406,7 @@ function AppContent() {
     setAbsenceDeadlineSettings(null);
     setAbsenceDetailsVisible(DEFAULT_ABSENCE_DETAILS_VISIBLE);
     setDailyReportCommentSettings(null);
+    setTacticalPlayerSettings(null);
     setCalendarSettings(null);
     if (authorized) {
       let active = true;
@@ -355,6 +414,8 @@ function AppContent() {
         if (!active) return;
         setDailyReportCommentSettings({ teamId: activeTeamId, uid: user.uid,
           enabled: data?.dailyReportCommentsEnabled === true });
+        setTacticalPlayerSettings({ teamId: activeTeamId, uid: user.uid,
+          enabled: data?.tacticalPlayerConversationsEnabled === true });
         setCalendarSettings({ teamId: activeTeamId, uid: user.uid,
           mondayStart: data?.calendarWeekStartsOnMonday === true });
         if (data) {
@@ -678,6 +739,14 @@ function AppContent() {
                 projects={projects} highlightProjects={highlightProjects} userProfiles={userProfiles} />}
             </Stack.Screen>
 
+            <Stack.Screen name="TacticalConversations">
+              {(props) => <TacticalConversationsScreen {...props} key={JSON.stringify([activeTeamId, currentUserUid])}
+                teamId={activeTeamId} currentUser={safeUserName} currentUserUid={currentUserUid}
+                userProfiles={userProfiles} membersReady={workspaceMembersReady} offline={isOffline}
+                playerConversationsEnabled={tacticalPlayerConversationsEnabled}
+                settingsReady={tacticalPlayerSettingsReady} />}
+            </Stack.Screen>
+
             <Stack.Screen name="ProjectDetail">
               {(props) => (
                 <ProjectDetailScreen
@@ -736,6 +805,8 @@ function AppContent() {
                   calendarSettingsReady={calendarSettingsReady}
                   dailyReportCommentsEnabled={dailyReportCommentsEnabled}
                   dailyReportCommentSettingsReady={dailyReportCommentSettingsReady}
+                  tacticalPlayerConversationsEnabled={tacticalPlayerConversationsEnabled}
+                  tacticalPlayerSettingsReady={tacticalPlayerSettingsReady}
                   {...props}
                   isAdmin={authIsAdmin}
                   currentUser={safeUserName}

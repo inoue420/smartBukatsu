@@ -147,6 +147,14 @@ exports.ensureTacticalNoteSummaries = onCall({ region: "asia-northeast1", timeou
 exports.cleanupExpiredTacticalNoteUploads = onSchedule({
   region: "asia-northeast1", schedule: "30 3 * * *", timeZone: "Asia/Tokyo", timeoutSeconds: 540, retryCount: 3,
 }, tacticalNotes.cleanupExpiredUploads);
+const { createTacticalConversationBackend } = require("./tacticalConversationBackend");
+const tacticalConversations = createTacticalConversationBackend({ firestore, FieldValue, Timestamp, FieldPath, HttpsError });
+exports.createTacticalConversation = onCall({ region: "asia-northeast1" }, tacticalConversations.create);
+exports.replyTacticalConversation = onCall({ region: "asia-northeast1" }, tacticalConversations.reply);
+exports.markTacticalConversationRead = onCall({ region: "asia-northeast1" }, tacticalConversations.markRead);
+exports.completeTacticalConversation = onCall({ region: "asia-northeast1" }, tacticalConversations.complete);
+exports.listTacticalConversations = onCall({ region: "asia-northeast1" }, tacticalConversations.list);
+exports.setTacticalPlayerConversations = onCall({ region: "asia-northeast1" }, tacticalConversations.setPlayerConversations);
 const DEFAULT_MAX_TEAMS_PER_USER = 5;
 const SHARP_RISE_MAX_TEAMS_PER_USER = 100;
 const MEMBER_MANAGER_ROLES = new Set(["owner", "admin", "staff"]);
@@ -772,10 +780,11 @@ const getAccountDocumentUpdates = (data, context) => {
 
 const getAccountDeletionContext = async (uid) => {
   const userRef = firestore.collection("users").doc(uid);
-  const [userSnap, ownedTeamsSnapshot, tacticalTeamIds, loadingReadTeamIds, reactionTeamIds, guardianTeamIds, originallyCreatedTeams, membershipArchiveTeamIds] = await Promise.all([
+  const [userSnap, ownedTeamsSnapshot, tacticalTeamIds, tacticalConversationTeamIds, loadingReadTeamIds, reactionTeamIds, guardianTeamIds, originallyCreatedTeams, membershipArchiveTeamIds] = await Promise.all([
     userRef.get(),
     firestore.collection("teams").where("createdBy", "==", uid).get(),
     tacticalNotes.relatedTeamIds(uid),
+    tacticalConversations.relatedTeamIds(uid),
     loadingOptimization.relatedTeamIds(uid),
     workspaceReactions.relatedTeamIds(uid),
     guardianAbsences.relatedTeamIds(uid),
@@ -788,6 +797,7 @@ const getAccountDeletionContext = async (uid) => {
       ...normalizeTeamIds(userData),
       ...ownedTeamsSnapshot.docs.map((teamSnapshot) => teamSnapshot.id),
       ...tacticalTeamIds,
+      ...tacticalConversationTeamIds,
       ...loadingReadTeamIds,
       ...reactionTeamIds,
       ...guardianTeamIds,
@@ -1972,6 +1982,7 @@ exports.deleteUserAccount = onCall(
       // Revoke membership first so an in-flight reaction transaction must retry
       // against the removed membership before its identity cleanup can finish.
       for (const teamEntry of context.teamEntries) {
+        anonymizedDocumentCount += await tacticalConversations.anonymizeTeam(teamEntry.teamRef, uid);
         anonymizedDocumentCount += await workspaceReactions.anonymizeTeam(teamEntry.teamRef, uid);
         anonymizedDocumentCount += await guardianAbsences.anonymizeTeam(teamEntry.teamRef, uid);
         anonymizedDocumentCount += await membership.anonymizeTeam(teamEntry.teamRef, uid);
@@ -2387,8 +2398,16 @@ exports.deleteExpiredCalendarAttachments = onSchedule(
 );
 
 const { handleDailyReportWritten: _dailyReportHandler, sendOperatorGuidanceNotification: _guidanceTransport,
-  deleteExpiredNotifications: runExpiredNotificationCleanup, ...notificationFunctions } = require("./notifications");
+  handleTacticalConversationCreated, deleteExpiredNotifications: runExpiredNotificationCleanup,
+  ...notificationFunctions } = require("./notifications");
 Object.assign(exports, notificationFunctions);
+exports.notifyTacticalConversationQuestion = onDocumentCreated({
+  document: "teams/{teamId}/tacticalConversations/{conversationId}", region: "asia-northeast1", retry: true,
+}, handleTacticalConversationCreated);
+exports.notifyTacticalConversationReply = onDocumentCreated({
+  document: "teams/{teamId}/tacticalConversations/{conversationId}/tacticalConversationReplies/{replyId}",
+  region: "asia-northeast1", retry: true,
+}, handleTacticalConversationCreated);
 const { createDailyMaintenanceHandler } = require("./dailyMaintenanceBackend");
 exports.deleteExpiredNotifications = onSchedule({
   region: "asia-northeast1", schedule: "45 3 * * *", timeZone: "Asia/Tokyo",

@@ -33,6 +33,7 @@ import { PASSWORD, hasAuthMethod, reauthenticateAccount, reauthenticationMethods
 import MembershipManagementModal, { AlumniArchiveModal } from "../components/MembershipManagementModal";
 import GradeOrderList from "../components/GradeOrderList";
 import { reorderTeamGrades } from "../services/gradeOrderService";
+import { setTacticalPlayerConversations } from "../services/tacticalConversationService";
 import MedicalSafetyNotice from "../components/MedicalSafetyNotice";
 import { auth, db } from "../firebase";
 import { memberGrades } from "../../functions/workspaceAudience";
@@ -172,6 +173,8 @@ const SettingsScreen = ({
   setAbsenceDetailsVisible,
   dailyReportCommentsEnabled = false,
   dailyReportCommentSettingsReady = false,
+  tacticalPlayerConversationsEnabled = false,
+  tacticalPlayerSettingsReady = false,
   calendarWeekStartsOnMonday = false,
   calendarSettingsReady = false,
   setUserProfiles,
@@ -484,6 +487,7 @@ const SettingsScreen = ({
     teamInfo: false,
     absence: false,
     dailyReportComments: false,
+    tacticalPlayers: false,
     calendar: false,
     alert: false,
     member: false,
@@ -532,6 +536,8 @@ const SettingsScreen = ({
   const calendarSettingsScope = JSON.stringify([activeTeamId, user?.uid]);
   const calendarSettingsScopeRef = useRef(calendarSettingsScope);
   calendarSettingsScopeRef.current = calendarSettingsScope;
+  const tacticalPlayerSave = useRef(null);
+  const [savingTacticalPlayers, setSavingTacticalPlayers] = useState(null);
   const calendarSaveRef = useRef(null);
   const [isSavingCalendarSettings, setIsSavingCalendarSettings] = useState(false);
   const [calendarSettingsDraft, setCalendarSettingsDraft] = useState({
@@ -1398,6 +1404,26 @@ const SettingsScreen = ({
       Alert.alert("保存できませんでした", error?.message || "権限と通信状態を確認してください。");
     } finally {
       if (commentSaveRequestRef.current === requestId) setIsSavingDailyReportComments(false);
+    }
+  };
+
+  const handleTacticalPlayerChange = async (enabled) => {
+    if (!isSupervisor || !activeTeamId || !tacticalPlayerSettingsReady || membershipBatchPending ||
+        tacticalPlayerSave.current?.scope === calendarSettingsScope) return;
+    const request = { scope: calendarSettingsScope };
+    tacticalPlayerSave.current = request;
+    setSavingTacticalPlayers(request.scope);
+    try {
+      await setTacticalPlayerConversations(activeTeamId, enabled);
+    } catch (error) {
+      if (calendarSettingsScopeRef.current === request.scope) {
+        Alert.alert("保存できませんでした", error?.message || "通信状態を確認し、もう一度お試しください。");
+      }
+    } finally {
+      if (tacticalPlayerSave.current === request) {
+        tacticalPlayerSave.current = null;
+        setSavingTacticalPlayers(null);
+      }
     }
   };
 
@@ -2271,6 +2297,21 @@ const SettingsScreen = ({
                     {isSavingDailyReportComments ? <ActivityIndicator color="#fff" />
                       : <Text style={styles.saveBtnText}>直接コメント設定を保存</Text>}
                   </TouchableOpacity>
+                </SectionCard>
+              )}
+
+              {isSupervisor && (
+                <SectionCard isExp={expanded.tacticalPlayers} onToggle={() => toggleSection("tacticalPlayers")}
+                  title="戦術ノートの動画で質問">
+                  <View style={styles.switchRow}>
+                    <Text style={[styles.thresholdLabel, { flex: 1 }]}>戦術ノートで選手同士のやり取りを許可</Text>
+                    <Switch accessibilityLabel="戦術ノートで選手同士のやり取りを許可"
+                      value={tacticalPlayerConversationsEnabled} onValueChange={handleTacticalPlayerChange}
+                      disabled={!tacticalPlayerSettingsReady || membershipBatchPending || savingTacticalPlayers === calendarSettingsScope}
+                      trackColor={{ false: "#d9d9d9", true: "#3498db" }} />
+                  </View>
+                  <Text style={styles.subText}>OFFの間、選手同士は過去の会話を閲覧できます。先生への質問と返信は引き続き使えます。</Text>
+                  {savingTacticalPlayers === calendarSettingsScope && <Text style={styles.subText}>設定を保存中…</Text>}
                 </SectionCard>
               )}
 

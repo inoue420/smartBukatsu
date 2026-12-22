@@ -60,7 +60,7 @@ function harness() {
       if (name === "firebase-functions/v2/firestore") return { onDocumentWritten: (_options, fn) => fn };
       if (name === "firebase-functions/v2/scheduler") return { onSchedule: (_options, fn) => fn };
       if (name === "firebase-functions/logger") return { warn() {}, error() {}, info() {} };
-      if (name === "./notificationCore" || name === "./workspaceAudience" || name === "node:crypto") return require(name);
+      if (["./notificationCore", "./workspaceAudience", "./membershipCore", "node:crypto"].includes(name)) return require(name);
       throw new Error(name);
     },
     fetch() { assert.fail("Summary tests must not send pushes"); },

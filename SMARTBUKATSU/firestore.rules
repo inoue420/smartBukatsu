@@ -186,6 +186,7 @@ service cloud.firestore {
         && (!request.resource.data.keys().hasAny(['originalCreatorUid']) || request.resource.data.originalCreatorUid == uid())
         && request.resource.data.get('calendarWeekStartsOnMonday', false) is bool
         && request.resource.data.get('dailyReportCommentsEnabled', false) is bool
+        && request.resource.data.get('tacticalPlayerConversationsEnabled', false) == false
         && validAbsenceDeadlineHours(request.resource.data.get('absenceDeadlineHoursBeforeStart', 0))
         && (request.resource.data.get('dailyReportCommentsEnabled', false) == false
           || request.resource.data.get('dailyReportCommentsUpdatedAt', null) == request.time);
@@ -193,6 +194,7 @@ service cloud.firestore {
         && resource.data.get('membershipBatchPending', false) == false
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['membershipOperationId', 'membershipBatchPending'])
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['originalCreatorUid'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['tacticalPlayerConversationsEnabled'])
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['absenceDeadlineHoursBeforeStart'])
           || validAbsenceDeadlineHours(request.resource.data.get('absenceDeadlineHoursBeforeStart', 0)))
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['calendarWeekStartsOnMonday'])
@@ -460,6 +462,30 @@ service cloud.firestore {
       match /tacticalNoteSummaries/{noteId} {
         allow read: if noteReader(teamId);
         allow write: if false;
+      }
+      match /tacticalConversations/{conversationId} {
+        function isConversationMember(memberId) {
+          let member = /databases/$(database)/documents/teams/$(teamId)/members/$(memberId);
+          return exists(member) && get(member).data.role in ['owner', 'admin', 'staff', 'captain', 'member'];
+        }
+        function canReadConversation(conversation) {
+          return signedIn() && (uid() == conversation.authorUid || uid() == conversation.recipientUid)
+            && conversation.get('accountRemoved', false) == false
+            && exists(/databases/$(database)/documents/teams/$(teamId))
+            && isConversationMember(conversation.authorUid) && isConversationMember(conversation.recipientUid);
+        }
+        allow get: if canReadConversation(resource.data);
+        allow list, write: if false;
+
+        match /tacticalConversationReplies/{replyId} {
+          function canReadReplies() {
+            let conversation = /databases/$(database)/documents/teams/$(teamId)/tacticalConversations/$(conversationId);
+            return exists(conversation) && canReadConversation(get(conversation).data);
+          }
+          allow get: if canReadReplies();
+          allow list: if request.query.limit is int && request.query.limit <= 100 && canReadReplies();
+          allow write: if false;
+        }
       }
       match /system/{documentId} {
         allow read, write: if false;

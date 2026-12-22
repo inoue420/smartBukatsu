@@ -225,6 +225,7 @@ const ProjectListScreen = ({
   onNotePlaybackStateChange,
   noteHeader = null,
   onCloseNotePlayback,
+  subscribePlaybackSources,
   isAdmin,
   currentUser,
   currentUserUid = "",
@@ -275,6 +276,8 @@ const ProjectListScreen = ({
   }, [activeTeamId, currentUserUid, userRole, canUploadVideos, canEditTags, focused]);
 
   const notePicker = route?.params?.notePicker;
+  const conversationPicker = notePicker?.purpose === "conversation";
+  const conversationPlayback = Boolean(notePlayback && subscribePlaybackSources);
   const { size: tagSize } = useVideoTagSize();
   const useScrollableNotePicker = Boolean(notePicker) && NOTE_PICKER_SCROLL_LAYOUT;
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
@@ -486,14 +489,20 @@ const ProjectListScreen = ({
   }, [selectedHighlightProject]);
   const referenceIds = [...new Set([...(notePlayback ? (notePlayback.clips || []).map((clip) => clip.projectId) : [...selectedHighlightVideoIds]), ...(editingHighlightProject?.videoIds || [])])].sort().join("|");
   const referenceKey = `${activeTeamId}|${referenceIds}`;
-  const referencesPending = highlightPending || Boolean(referenceIds && loadedReferenceKey !== referenceKey && referenceIds.split("|").some((id) => !projects.some((project) => project.id === id)));
+  const referencesPending = highlightPending || Boolean(referenceIds && loadedReferenceKey !== referenceKey &&
+    (conversationPlayback || referenceIds.split("|").some((id) => !projects.some((project) => project.id === id))));
   useEffect(() => {
     if (!focused || !activeTeamId || !referenceIds) return undefined;
     setReferenceError("");
     let active = true;
-    const stop = subscribeProjectsByIds(activeTeamId, referenceIds.split("|"), (items) => { if (active) { setReferencedProjects(items); setLoadedReferenceKey(referenceKey); } }, () => { if (active) setReferenceError("参照動画を読み込めませんでした。"); });
+    const subscribe = subscribePlaybackSources || subscribeProjectsByIds;
+    const stop = subscribe(activeTeamId, referenceIds.split("|"), (items) => { if (active) { setReferencedProjects(items); setLoadedReferenceKey(referenceKey); } }, () => {
+      if (!active) return;
+      if (conversationPlayback) { setReferencedProjects([]); setLoadedReferenceKey(""); }
+      setReferenceError("参照動画を読み込めませんでした。");
+    });
     return () => { active = false; stop(); };
-  }, [activeTeamId, focused, referenceIds, referenceRetry]);
+  }, [activeTeamId, focused, referenceIds, referenceRetry, subscribePlaybackSources, conversationPlayback]);
 
   const highlightClipProjects = useMemo(() => {
     if (!selectedHighlightProject) return projects;
@@ -507,12 +516,20 @@ const ProjectListScreen = ({
   const [searchMode, setSearchMode] = useState(notePicker?.mode || "OR");
 
   const { allClips, availableTags } = useMemo(() => {
-    if (notePlayback) return { allClips: buildNotePlaybackClips(notePlayback, projects), availableTags: [] };
+    if (notePlayback) {
+      const sources = conversationPlayback ? referencedProjects.filter((project) => project.participants !== "coach") : projects;
+      const allClips = buildNotePlaybackClips(notePlayback, sources);
+      return { allClips: conversationPlayback ? allClips.map((clip) => {
+        const source = sources.find((project) => project.id === clip.projectId);
+        const shared = source?.tags?.some((tag) => tag && String(tag.id) === clip.tagId && tag.status !== "private");
+        return shared ? clip : { ...clip, url: null };
+      }) : allClips, availableTags: [] };
+    }
     const clips = [];
     const tagSet = new Set();
 
     highlightClipProjects.forEach((p) => {
-      if (p.status === "deleted") return;
+      if (p.status === "deleted" || (conversationPicker && p.participants === "coach")) return;
 
       getProjectTagGroup(p).tags?.forEach((qt) => tagSet.add(qt));
 
@@ -528,6 +545,7 @@ const ProjectListScreen = ({
       );
 
       p.tags.forEach((tag) => {
+        if (conversationPicker && tag.status === "private") return;
         if (tag.status === "private" && !canViewRecordedTag(tag, viewingViewer)) return;
 
         const individualTags = tag.label
@@ -545,13 +563,15 @@ const ProjectListScreen = ({
           ? normalizeClipSeconds(tag.postSeconds, projectPostSeconds)
           : projectPostSeconds;
 
+        const time = conversationPicker ? Number(tag.videoTime) : tag.videoTime;
+        if (conversationPicker && (!Number.isFinite(time) || time < 0 || time + post <= Math.max(0, time - pre))) return;
         clips.push({
           id: tag.id,
           projectId: p.id,
           project: p.title,
           url: p.videoUrl,
-          start: Math.max(0, tag.videoTime - pre),
-          end: tag.videoTime + post,
+          start: Math.max(0, time - pre),
+          end: time + post,
           user: tag.user,
           type: p.type,
           date: p.date,
@@ -564,7 +584,8 @@ const ProjectListScreen = ({
 
     clips.sort((a, b) => a.start - b.start);
     return { allClips: clips, availableTags: Array.from(tagSet).sort() };
-  }, [highlightClipProjects, displayUserName, currentUserUid, getProjectTagGroup, notePlayback, projects]);
+  }, [highlightClipProjects, displayUserName, currentUserUid, getProjectTagGroup, notePlayback, projects,
+    conversationPicker, conversationPlayback, referencedProjects]);
 
   const currentClips = useMemo(() => {
     if (selectedHighlightTags.length === 0) {
@@ -1899,7 +1920,10 @@ const ProjectListScreen = ({
 
   const handleToggleNoteClip = (clip) => {
     try {
-      setNoteSelection(toggleNoteClipSelection(noteSelection, clip, attachedNoteKeys));
+      const selection = toggleNoteClipSelection(noteSelection, clip, attachedNoteKeys);
+      if (!conversationPicker) setNoteSelection(selection);
+      else if (selectedHighlightProjectId) setNoteSelection(selection.map((item) =>
+        item.viewingProjectId ? item : { ...item, viewingProjectId: selectedHighlightProjectId }));
     } catch (error) {
       Alert.alert("選択上限", error.message);
     }
@@ -1907,9 +1931,12 @@ const ProjectListScreen = ({
 
   const handleConfirmNoteSelection = () => {
     if (!notePicker || !noteSelectionEnabled || !noteSelection.length) return;
-    const available = buildNoteClips(projects, { videoIds: projects.map((p) => p.id) });
+    const forConversation = notePicker.purpose === "conversation";
+    const eligibleProjects = forConversation ? projects.filter((project) => project.participants !== "coach") : projects;
+    const available = buildNoteClips(eligibleProjects, { videoIds: eligibleProjects.map((p) => p.id) });
     const clips = noteSelection.filter((clip) => available.some((current) =>
-      noteClipKey(current) === noteClipKey(clip) && current.sourceUrl === clip.sourceUrl));
+      noteClipKey(current) === noteClipKey(clip) && current.sourceUrl === clip.sourceUrl &&
+      (!forConversation || (clip.viewingProjectId && current.start === clip.start && current.end === clip.end))));
     if (clips.length !== noteSelection.length) {
       setNoteSelection(clips);
       Alert.alert("場面を確認", "削除・非公開化などで利用できなくなった場面を選択から外しました。内容を確認して再度追加してください。");
@@ -1919,7 +1946,8 @@ const ProjectListScreen = ({
     setIsPlaying(false);
     setHasReachedPlaylistEnd(true);
     navigation.dispatch({ ...CommonActions.setParams({
-      noteAttachmentResult: { clips, sourceId: selectedHighlightProjectId || "", teamId: activeTeamId },
+      noteAttachmentResult: { clips, sourceId: selectedHighlightProjectId || "", teamId: activeTeamId,
+        ...(forConversation ? { purpose: "conversation" } : {}) },
     }), source: notePicker.returnKey });
     navigation.goBack();
   };
@@ -2118,7 +2146,7 @@ const ProjectListScreen = ({
   const renderFullscreenButton = () => !useScrollableNotePicker && (
     <TouchableOpacity style={styles.fullscreenBtn} accessibilityRole="button"
       accessibilityLabel={isLandscape ? "全画面を閉じる" : "全画面にする"}
-      onPress={isLandscape ? closeLandscapeMode : openLandscapeMode}>
+      onPress={isLandscape ? (conversationPlayback ? onCloseNotePlayback : closeLandscapeMode) : openLandscapeMode}>
       <Text style={styles.fullscreenBtnText}>{isLandscape ? "><" : "[  ]"}</Text>
     </TouchableOpacity>
   );
@@ -2193,7 +2221,7 @@ const ProjectListScreen = ({
           onPlaybackStatusUpdate={handlePlaybackStatusUpdate}
           onLoad={() => { playbackSpeed.onNativeLoad(); setNativeLoadVersion((version) => version + 1); }}
           onError={notePlayback ? handleNotePlaybackError : undefined}
-          useNativeControls={true}
+          useNativeControls={!conversationPlayback}
           shouldPlay={isPlaying}
         />
       )}
@@ -2237,6 +2265,19 @@ const ProjectListScreen = ({
       <View testID="video-playback-controls" style={[styles.videoControls, { zIndex: 100 }]}>
         <View style={styles.videoTimeAndSpeed}>
           <Text style={styles.videoTimeDisplay}>{formatTime(videoTime)}</Text>
+          {conversationPlayback && currentClip?.url && notePlaybackError !== clipPlaybackKey && <>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel={isPlaying ? "一時停止" : "再生"}
+              style={styles.fullscreenBtn} onPress={() => {
+                if (hasReachedPlaylistEnd) handleSelectClip(currentClipIndex);
+                else if (transition.canObserve(transition.current())) setIsPlaying(!isPlaying);
+              }}>
+              <Text style={styles.fullscreenBtnText}>{isPlaying ? "Ⅱ" : "▶"}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel="場面の先頭から再生"
+              style={styles.fullscreenBtn} onPress={() => handleSelectClip(currentClipIndex)}>
+              <Text style={styles.fullscreenBtnText}>↶</Text>
+            </TouchableOpacity>
+          </>}
           {showPlaybackSpeed && renderSpeedButton(true)}
           {hasVideoTag && renderTagVisibilityButton(true)}
         </View>
@@ -2381,9 +2422,9 @@ const ProjectListScreen = ({
             style={styles.backButton}
             onPress={() => notePlayback ? onCloseNotePlayback() : navigation.goBack()}
           >
-            <Text style={styles.backButtonText}>{notePlayback ? "◁ 一覧" : notePicker ? "◁ ノート" : "◁ ホーム"}</Text>
+            <Text style={styles.backButtonText}>{conversationPlayback ? "◁ 会話" : notePlayback ? "◁ 一覧" : conversationPicker ? "◁ 質問" : notePicker ? "◁ ノート" : "◁ ホーム"}</Text>
           </TouchableOpacity>
-          <Text style={styles.headerTitle}>{notePlayback ? "戦術ノート" : notePicker ? "場面を選択" : "🎬 動画"}</Text>
+          <Text style={styles.headerTitle}>{conversationPlayback ? "動画で質問" : notePlayback ? "戦術ノート" : notePicker ? "場面を選択" : "🎬 動画"}</Text>
           <GuideHelpLink
             topic={notePlayback ? "tactics-read" : notePicker ? "tactics"
               : activeTab === "list" ? "video-create"
@@ -2449,7 +2490,11 @@ const ProjectListScreen = ({
             >
               {!isLandscape && !notePlayback && renderTagSelector()}
 
-              {referencesPending ? <View style={{ padding: 20 }}><Text>参照動画を読み込み中…</Text>{!!referenceError && <TouchableOpacity onPress={() => setReferenceRetry((value) => value + 1)}><Text>{referenceError} タップして再試行</Text></TouchableOpacity>}</View> : currentClips.length === 0 ? (
+              {referencesPending ? <View style={{ padding: 20 }}>
+                <Text>参照動画を読み込み中…</Text>
+                {!!referenceError && <TouchableOpacity onPress={() => setReferenceRetry((value) => value + 1)}><Text>{referenceError} タップして再試行</Text></TouchableOpacity>}
+                {isLandscape && conversationPlayback && renderFullscreenButton()}
+              </View> : currentClips.length === 0 ? (
                 <View
                   style={{
                     flex: 1,

@@ -76,10 +76,12 @@ test("account deletion includes historical proxy teams after leaving a team", as
     firestore: { collection: (name) => name === "users" ? { doc: () => ({ get: async () => ({ exists: true, data: () => ({ teamIds: [] }) }) }) }
       : { where: () => ({ get: async () => ({ docs: [] }) }), doc: () => teamRef } },
     normalizeTeamIds: () => [], tacticalNotes: { relatedTeamIds: async () => [] }, loadingOptimization: { relatedTeamIds: async () => [] },
+    tacticalConversations: { relatedTeamIds: async () => ["former-conversation-team"] },
     membership: { relatedTeamIds: async () => [] }, workspaceReactions: { relatedTeamIds: async () => [] }, guardianAbsences: { relatedTeamIds: async () => ["departed"] },
   });
   const context = await getContext("synthetic-person");
-  assert.deepEqual(Array.from(context.teamIds), ["departed"]); assert.equal(context.teamEntries[0].teamId, "departed");
+  assert.deepEqual(Array.from(context.teamIds), ["former-conversation-team", "departed"]);
+  assert.equal(context.teamEntries[1].teamId, "departed");
 });
 
 test("account anonymization preserves a manual child's identity even when its name or ID matches the deleted parent", () => {

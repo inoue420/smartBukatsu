@@ -1,5 +1,8 @@
 {
   "indexes": [
+    { "collectionGroup": "tacticalConversations", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "participantUids", "arrayConfig": "CONTAINS" }, { "fieldPath": "updatedAt", "order": "DESCENDING" }] },
+    { "collectionGroup": "tacticalConversations", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "participantUids", "arrayConfig": "CONTAINS" }, { "fieldPath": "awaitingTeacherUid", "order": "ASCENDING" }, { "fieldPath": "updatedAt", "order": "DESCENDING" }] },
+    { "collectionGroup": "tacticalConversations", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "recipientUid", "order": "ASCENDING" }, { "fieldPath": "teacherCompletedAt", "order": "DESCENDING" }] },
     { "collectionGroup": "supportCases", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "caseType", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "createdAt", "order": "DESCENDING" }] },
     { "collectionGroup": "supportCases", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "caseType", "order": "ASCENDING" }, { "fieldPath": "reporterUid", "order": "ASCENDING" }, { "fieldPath": "createdAt", "order": "DESCENDING" }] },
     {"collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{"fieldPath": "role", "order": "ASCENDING"}, {"fieldPath": "graduationFiscalYear", "order": "ASCENDING"}, {"fieldPath": "name", "order": "ASCENDING"}]},
@@ -195,6 +198,11 @@
     }
   ],
   "fieldOverrides": [
+    { "collectionGroup": "tacticalConversations", "fieldPath": "clips", "indexes": [] },
+    { "collectionGroup": "tacticalConversations", "fieldPath": "participantUids", "indexes": [
+      { "arrayConfig": "CONTAINS", "queryScope": "COLLECTION" },
+      { "arrayConfig": "CONTAINS", "queryScope": "COLLECTION_GROUP" }
+    ] },
     {
       "collectionGroup": "supportAccountDeletions",
       "fieldPath": "expiresAt",

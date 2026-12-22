@@ -231,6 +231,38 @@ function mountNote(os, overrides = {}) {
 }
 
 for (const os of ["android", "ios"]) {
+  test(`${os}: a conversation starts the linked scene, controls it in landscape, and exits to the conversation`, async () => {
+    const fixture = playbackFixture("youtube"), scene = fixture.notePlayback.clips[1];
+    let receive, closed = 0;
+    const screen = mountNote(os, { ...fixture, windowDimensions: () => ({ width: 844, height: 390 }),
+      notePlaybackState: { clipKey: noteClipKey(scene), sourceUrl: scene.sourceUrl, start: scene.start, end: scene.end,
+        positionSeconds: scene.start, isPlaying: true }, onCloseNotePlayback: () => { closed++; },
+      subscribePlaybackSources: (_team, _ids, next) => { receive = next; return () => {}; } });
+    screen.render();
+    assert.equal(screen.find((node) => node.type === "YoutubePlayer"), null, "wait for the authorized source lookup");
+    const sources = fixture.projects.map((project) => ({ ...project, tags: fixture.notePlayback.clips
+      .filter((clip) => clip.projectId === project.id).map((clip) => ({ id: clip.tagId, status: "shared" })) }));
+    receive(sources); screen.render();
+    const seeks = [];
+    const video = screen.find((node) => node.type === "YoutubePlayer");
+    video.props.ref.current = { seekTo(value) { seeks.push(value); }, getCurrentTime: async () => scene.start };
+    video.props.onReady(); screen.render();
+    for (const poll of [...screen.timers.values()]) await poll();
+    screen.render();
+    assert.deepEqual(seeks, [scene.start]);
+    const button = (accessibilityLabel) => screen.find((node) => node.props?.accessibilityLabel === accessibilityLabel);
+    button("一時停止").props.onPress(); screen.render();
+    assert.equal(screen.find((node) => node.type === "YoutubePlayer").props.play, false);
+    button("再生").props.onPress(); screen.render();
+    assert.equal(screen.find((node) => node.type === "YoutubePlayer").props.play, true);
+    button("場面の先頭から再生").props.onPress(); screen.render();
+    assert.deepEqual(seeks, [scene.start, scene.start]);
+    button("全画面を閉じる").props.onPress();
+    assert.equal(closed, 1);
+    receive([]); screen.render();
+    assert.equal(screen.find((node) => node.type === "YoutubePlayer"), null, "a removed source must beat any cached base project");
+    screen.unmount();
+  });
   test(`${os}: an older playlist stays selected while loading and yields to newer live page data`, () => {
     let receive;
     const screen = mountNote(os, { notePlayback: null, highlightProjects: [], route: { params: { notePicker: { sourceId: "older", teamId: "team" } } },

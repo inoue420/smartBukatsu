@@ -332,6 +332,10 @@ export default function TacticalNotesScreen({ route, navigation, projects = [], 
       <Text style={s.heading}>戦術ノート</Text>
       <GuideHelpLink topic="tactics" />
     </View>
+    {!draft && <View style={s.row}>
+      <Button title="チームノート" selected onPress={() => {}} />
+      <Button title="動画で質問" onPress={() => navigation.push("TacticalConversations", { teamId: activeTeamId })} />
+    </View>}
     <Text style={s.info}>保護者以外のチーム全員に公開されます。担当者の指定は閲覧範囲を制限しません。</Text>
     {!!error && <Text style={s.error}>{error}</Text>}
     {!!selectedError && draft && <Text style={s.error}>{selectedError}</Text>}
