@@ -20,6 +20,11 @@ service firebase.storage {
         ).data.role in ['owner', 'admin', 'staff', 'captain'];
     }
 
+    // Only the backend may serve images after checking the current channel audience.
+    match /workspacePostAttachments/{path=**} {
+      allow read, write: if false;
+    }
+
     function isAllowedAttachment() {
       return request.resource.size <= 10 * 1024 * 1024 &&
         (

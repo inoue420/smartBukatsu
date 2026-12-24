@@ -13,7 +13,13 @@ import {
   Keyboard,
   Alert,
   ActivityIndicator,
+  Image,
 } from "react-native";
+import * as ImagePicker from "expo-image-picker";
+import WorkspacePostAttachments from "../components/WorkspacePostAttachments";
+import WorkspaceImageViewer from "../components/WorkspaceImageViewer";
+import { pruneWorkspaceImages } from "../services/workspaceImageCache";
+import { newImagePostId, submitWorkspaceImages } from "../services/workspacePostAttachmentService";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { useAuth } from "../AuthContext";
@@ -130,6 +136,52 @@ const defaultChannels = [
     allowedRoleGroups: DEFAULT_ALLOWED_ROLE_GROUPS,
   },
 ];
+
+function PhotoIcon() {
+  const ink = COLORS.textMain;
+  return (
+    <View pointerEvents="none" style={{ width: 25, height: 22, borderRadius: 5,
+      borderWidth: 2, borderColor: ink, overflow: "hidden" }}>
+      <View style={{ position: "absolute", top: 3, left: 4, width: 4, height: 4,
+        borderRadius: 2, backgroundColor: ink }} />
+      {[{ left: -3, top: 12 }, { left: 7, top: 8 }].map(position => (
+        <View key={position.left} style={{ position: "absolute", ...position, width: 16, height: 16,
+          transform: [{ rotate: "45deg" }], borderTopLeftRadius: 3, borderTopWidth: 2,
+          borderLeftWidth: 2, borderColor: ink, backgroundColor: COLORS.card }} />
+      ))}
+    </View>
+  );
+}
+
+// Track the visible cards per ScrollView so offscreen images can be released.
+function imageViewport() {
+  const cards = new Map();
+  let top = 0, height = 0;
+  const check = card => {
+    const visible = height > 0 && card.y < top + height && card.y + card.height > top;
+    if (card.show && visible !== card.visible) {
+      card.visible = visible;
+      card.show(visible);
+    }
+  };
+  function register(id, fields) {
+    const card = { ...cards.get(id), ...fields };
+    cards.set(id, card);
+    check(card);
+  }
+  return {
+    watch(id, show) {
+      register(id, { show });
+      return () => cards.delete(id);
+    },
+    layout(id, layout) { register(id, layout); },
+    props: {
+      scrollEventThrottle: 120,
+      onLayout(event) { height = event.nativeEvent.layout.height; cards.forEach(check); },
+      onScroll(event) { top = event.nativeEvent.contentOffset.y; cards.forEach(check); },
+    },
+  };
+}
 
 const WorkspaceHomeScreen = ({
   history = null,
@@ -332,6 +384,7 @@ const WorkspaceHomeScreen = ({
   const [searchQuery, setSearchQuery] = useState("");
 
   const [channels, setChannels] = useState(defaultChannels);
+  const [imagesEnabled, setImagesEnabled] = useState(false);
   const [channelsLoaded, setChannelsLoaded] = useState(false);
   const [channelError, setChannelError] = useState("");
   const [selectedChannelId, setActiveChannelId] = useState(null);
@@ -341,12 +394,16 @@ const WorkspaceHomeScreen = ({
   const [currentTime, setCurrentTime] = useState(() => Date.now());
 
   useEffect(() => {
-    const intervalId = setInterval(() => setCurrentTime(Date.now()), 60 * 1000);
+    const intervalId = setInterval(() => {
+      setCurrentTime(Date.now());
+      pruneWorkspaceImages();
+    }, 60 * 1000);
     return () => clearInterval(intervalId);
   }, []);
 
   useEffect(() => {
     setChannels(defaultChannels);
+    setImagesEnabled(false);
     setChannelsLoaded(false);
     setChannelError("");
     setActiveChannelId(null);
@@ -365,6 +422,7 @@ const WorkspaceHomeScreen = ({
       if (!docSnap.exists() && docSnap.metadata?.fromCache) return;
       if (docSnap.exists()) {
         const data = docSnap.data();
+        setImagesEnabled(data.workspaceImagesEnabled !== false);
         if (
           data.channels &&
           Array.isArray(data.channels) &&
@@ -410,7 +468,7 @@ const WorkspaceHomeScreen = ({
   const notificationChannel = notificationPost && visibleChannels.find((channel) =>
     channel.id === notificationPost.channelId || channel.name === notificationPost.channel);
   const activeChannelObj =
-    notificationChannel || visibleChannels.find((c) => c.id === selectedChannelId) || visibleChannels[0];
+    visibleChannels.find((c) => c.id === selectedChannelId) || notificationChannel || visibleChannels[0];
   const activeChannelId = activeChannelObj?.id || "";
   useEffect(() => {
     if (activeChannelObj && selectedChannelId !== activeChannelObj.id) setActiveChannelId(activeChannelObj.id);
@@ -514,6 +572,23 @@ const WorkspaceHomeScreen = ({
   }, [channelScopeKey]);
 
   const [newPostText, setNewPostText] = useState("");
+  const [photos, setPhotos] = useState([]);
+  const feedImages = useMemo(imageViewport, []);
+  const pinnedImages = useMemo(imageViewport, []);
+  const [preview, setPreview] = useState(null);
+  const [imageBusy, setImageBusy] = useState(false);
+  const imageLock = useRef(false);
+  const imagePostId = useRef(null);
+  const imageScope = useRef(null);
+  const destination = JSON.stringify([activeTeamId, currentUserUid, activeChannelId]);
+  useEffect(() => {
+    imageScope.current = destination;
+    setPhotos([]);
+    setPreview(null);
+    setReplyingTo(null);
+    imagePostId.current = null;
+    return () => { imageScope.current = null; };
+  }, [destination]);
   const [expandedPostId, setExpandedPostId] = useState(null);
   const [replyDraftsByPostId, setReplyDraftsByPostId] = useState({});
   const isSendingReplyRef = useRef(false);
@@ -939,9 +1014,28 @@ const WorkspaceHomeScreen = ({
     if (isNotifModalVisible && history && !history.all) history.searchAll();
   }, [isNotifModalVisible]);
 
+  const moveToChannel = (id, afterMove) => {
+    const move = () => {
+      if (imageLock.current || imageScope.current !== destination) return;
+      if (id !== activeChannelId) {
+        setReplyingTo(null);
+        setActiveLongPressPostId(null);
+        setActiveChannelId(id);
+      }
+      afterMove?.();
+    };
+    if (imageLock.current) return;
+    if (photos.length && id !== activeChannelId) {
+      Alert.alert("添付画像を取り消して移動しますか？", "本文は入力欄に残ります。引用は解除されます。", [
+        { text: "キャンセル", style: "cancel" },
+        { text: "移動する", onPress: move },
+      ]);
+    } else move();
+  };
+
   useEffect(() => {
     const targetPostId = route?.params?.postId;
-    if (!targetPostId || !channelsReady) return;
+    if (!targetPostId || !channelsReady || imageLock.current) return;
     const targetPost = posts.find((post) => post.id === targetPostId);
     if (!targetPost) return;
     const targetChannel = visibleChannels.find(
@@ -949,11 +1043,10 @@ const WorkspaceHomeScreen = ({
         channel.id === targetPost.channelId || channel.name === targetPost.channel,
     );
     if (targetChannel) {
-      setActiveChannelId(targetChannel.id);
-      setExpandedPostId(targetPostId);
+      moveToChannel(targetChannel.id, () => setExpandedPostId(targetPostId));
     }
     navigation.setParams({ postId: undefined, replyId: undefined });
-  }, [channels, channelsReady, userProfiles, navigation, posts, route?.params?.postId]);
+  }, [channels, channelsReady, userProfiles, navigation, posts, route?.params?.postId, imageBusy]);
 
   useEffect(() => {
     if (!isOffline) {
@@ -992,6 +1085,7 @@ const WorkspaceHomeScreen = ({
   };
 
   const openAddChannelModal = () => {
+    if (imageLock.current) return;
     if (!isStaffOrAbove || isOffline || membershipBatchPending || isSavingChannel) return;
     channelInitialForm.current = null;
     setEditingChannel(null);
@@ -1005,6 +1099,7 @@ const WorkspaceHomeScreen = ({
   };
 
   const openEditChannelModal = (channel) => {
+    if (imageLock.current) return;
     if (!isStaffOrAbove || isOffline || membershipBatchPending || isSavingChannel) return;
     setEditingChannel(channel);
     setNewChannelName(channelDisplayName(channel));
@@ -1061,7 +1156,7 @@ const WorkspaceHomeScreen = ({
       const updatedChannels = await saveWorkspaceChannel(activeTeamId, nextChannel, editingChannel, defaultChannels);
       if (channelScopeRef.current !== visit || channelSaveRef.current !== visit) return;
       setChannels(updatedChannels);
-      setActiveChannelId(nextChannel.id);
+      moveToChannel(nextChannel.id);
       resetChannelForm();
     } catch (error) {
       if (channelScopeRef.current !== visit || channelSaveRef.current !== visit) return;
@@ -1074,6 +1169,11 @@ const WorkspaceHomeScreen = ({
   };
 
   const handleDeleteChannel = (channel) => {
+    if (imageLock.current) return;
+    if (photos.length && channel.id === activeChannelId) {
+      Alert.alert("添付画像があります", "画像を投稿するか、添付を取り消してから削除してください。");
+      return;
+    }
     if (channel.id === "ch_1" || channel.id === "ch_diary") {
       Alert.alert(
         "エラー",
@@ -1129,7 +1229,61 @@ const WorkspaceHomeScreen = ({
       ? current.filter((item) => item !== uid) : [...current, uid]);
   };
 
+  const pickPhotos = async () => {
+    if (imageLock.current || photos.length >= 3 || isOffline) return;
+    imageLock.current = true;
+    setImageBusy(true);
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"], allowsMultipleSelection: true, selectionLimit: 3 - photos.length, quality: 1,
+      });
+      if (!result.canceled && imageScope.current === destination) {
+        setPhotos([...photos, ...result.assets].slice(0, 3));
+        imagePostId.current = null;
+      }
+    } catch {
+      Alert.alert("画像を選択できませんでした", "写真へのアクセス許可を確認してください。");
+    } finally {
+      imageLock.current = false;
+      setImageBusy(false);
+    }
+  };
+
+  const sendPhotos = async () => {
+    if (isOffline || !imagesEnabled || !activeTeamId || !currentUserUid) {
+      Alert.alert("画像を送信できません", "通信状態と掲示板の設定を確認してください。");
+      return;
+    }
+    imageLock.current = true;
+    setImageBusy(true);
+    const content = newPostText.trim();
+    const stillCurrent = () => imageScope.current === destination;
+    try {
+      if (!await confirmContentForSubmission(content, "workspace_post") || !stillCurrent()) return;
+      if (!imagePostId.current) imagePostId.current = newImagePostId();
+      await submitWorkspaceImages({
+        teamId: activeTeamId, channelId: activeChannelId, uid: currentUserUid,
+        postId: imagePostId.current, content,
+        mentionedUids: getMentionedUids(content), replyTo: replyingTo,
+      }, photos, stillCurrent);
+      if (!stillCurrent()) return;
+      imagePostId.current = null;
+      setPhotos([]);
+      setNewPostText("");
+      setReplyingTo(null);
+      Keyboard.dismiss();
+    } catch (error) {
+      if (stillCurrent()) Alert.alert("画像付き投稿を確認できませんでした", error.message === "image-size"
+        ? "圧縮後に3MBを超える画像があります。画像を選び直してください。"
+        : "入力内容を保持しています。投稿一覧と通信状態、投稿権限を確認してから再度お試しください。");
+    } finally {
+      imageLock.current = false;
+      setImageBusy(false);
+    }
+  };
+
   const handleCreatePost = async () => {
+    if (imageLock.current) return;
     if (newPostText.trim() === "") return;
     if (memberEntries.length === 0) {
       Alert.alert(
@@ -1139,6 +1293,7 @@ const WorkspaceHomeScreen = ({
       return;
     }
 
+    if (photos.length) return sendPhotos();
     const contentToPost = newPostText.trim();
     const canSubmit = await confirmContentForSubmission(
       contentToPost,
@@ -1530,8 +1685,11 @@ const WorkspaceHomeScreen = ({
     }
   };
 
-  const insertText = (textToInsert) =>
+  const insertText = (textToInsert) => {
+    if (imageLock.current) return;
+    imagePostId.current = null;
     setNewPostText((prev) => prev + textToInsert);
+  };
 
   let filteredPosts = posts.filter(
     (post) =>
@@ -1557,6 +1715,7 @@ const WorkspaceHomeScreen = ({
     });
 
   const renderPostCard = (post, isPinnedArea = false) => {
+    const viewport = isPinnedArea ? pinnedImages : feedImages;
     const isPending = post.status === "pending";
     const validReplies = post.replies
       ? post.replies.filter(
@@ -1578,6 +1737,38 @@ const WorkspaceHomeScreen = ({
       isReadEligible &&
       post.user !== displayUserName &&
       !isPostReadByCurrentUser(post);
+    const markRead = () => {
+      if (isPending || !isUnread || imageScope.current !== destination) return;
+      setPosts((prevPosts) =>
+        prevPosts.map((p) =>
+          p.id === post.id
+            ? {
+                ...p,
+                readBy: [...new Set([...(p.readBy || []), currentUser])],
+                readByUids: currentUserUid
+                  ? [
+                      ...new Set([
+                        ...(p.readByUids || []),
+                        currentUserUid,
+                      ]),
+                    ]
+                  : p.readByUids || [],
+              }
+            : p,
+        ),
+      );
+      if (activeTeamId) {
+        markWorkspacePostRead(
+          activeTeamId,
+          post.id,
+          currentUserUid,
+          currentUser,
+          separateReads,
+        ).catch((error) => {
+          console.log("掲示板既読更新エラー:", error);
+        });
+      }
+    };
 
     return (
       <TouchableOpacity
@@ -1593,40 +1784,11 @@ const WorkspaceHomeScreen = ({
           },
         ]}
         activeOpacity={0.8}
+        onLayout={post.imageBatch ? event => viewport.layout(post.id, event.nativeEvent.layout) : undefined}
         onPress={() => {
           if (!isPending) {
             toggleThread(post.id);
-            if (isUnread) {
-              setPosts((prevPosts) =>
-                prevPosts.map((p) =>
-                  p.id === post.id
-                    ? {
-                        ...p,
-                        readBy: [...new Set([...(p.readBy || []), currentUser])],
-                        readByUids: currentUserUid
-                          ? [
-                              ...new Set([
-                                ...(p.readByUids || []),
-                                currentUserUid,
-                              ]),
-                            ]
-                          : p.readByUids || [],
-                      }
-                    : p,
-                ),
-              );
-              if (activeTeamId) {
-                markWorkspacePostRead(
-                  activeTeamId,
-                  post.id,
-                  currentUserUid,
-                  currentUser,
-                  separateReads,
-                ).catch((error) => {
-                  console.log("掲示板既読更新エラー:", error);
-                });
-              }
-            }
+            markRead();
           }
         }}
         onLongPress={() => !isPending && setActiveLongPressPostId(post.id)}
@@ -1681,6 +1843,11 @@ const WorkspaceHomeScreen = ({
         >
           {renderContentWithMentions(post.content)}
         </Text>
+        {post.imageBatch && activeChannelObj && post.channelId === activeChannelId && !membershipBatchPending &&
+          canViewChannel(activeChannelObj, { ...currentUserProfile, role: userRole }, audienceMembers) &&
+          <WorkspacePostAttachments key={destination + post.imageBatch} viewport={viewport}
+          post={post} teamId={activeTeamId} uid={currentUserUid} onViewed={markRead}
+          now={currentTime} offline={isOffline} />}
 
         {!isPending && isPinnedArea && (
           <View style={styles.compactReactions}>
@@ -1882,6 +2049,7 @@ const WorkspaceHomeScreen = ({
             )}
             <TouchableOpacity
               style={styles.longPressMenuItem}
+              disabled={imageBusy}
               onPress={() => {
                 insertText(`@${post.user} `);
                 setActiveLongPressPostId(null);
@@ -1891,7 +2059,10 @@ const WorkspaceHomeScreen = ({
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.longPressMenuItem}
+              disabled={imageBusy}
               onPress={() => {
+                if (imageLock.current) return;
+                imagePostId.current = null;
                 setReplyingTo({ user: post.user, content: post.content });
                 setActiveLongPressPostId(null);
               }}
@@ -2196,7 +2367,7 @@ const WorkspaceHomeScreen = ({
           <TouchableOpacity
             style={{ flex: 1, justifyContent: "center", marginRight: 10 }}
             activeOpacity={canOpenTeamSelect ? 0.75 : 1}
-            disabled={!canOpenTeamSelect}
+            disabled={!canOpenTeamSelect || imageBusy}
             onPress={() => navigation.navigate("TeamSelect")}
           >
             <Text style={styles.headerTitle} numberOfLines={1}>
@@ -2350,10 +2521,8 @@ const WorkspaceHomeScreen = ({
                   styles.channelTab,
                   activeChannelId === channel.id && styles.activeTab,
                 ]}
-                onPress={() => {
-                  setActiveChannelId(channel.id);
-                  setReplyingTo(null);
-                }}
+                disabled={imageBusy}
+                onPress={() => moveToChannel(channel.id)}
                 onLongPress={() => {
                   if (!isStaffOrAbove) return;
                   openEditChannelModal(channel);
@@ -2392,6 +2561,7 @@ const WorkspaceHomeScreen = ({
             </View>
             <ScrollView
               style={styles.pinnedScrollArea}
+              {...pinnedImages.props}
               nestedScrollEnabled={true}
             >
               {pinnedPosts.map((post) => renderPostCard(post, true))}
@@ -2401,6 +2571,7 @@ const WorkspaceHomeScreen = ({
 
         <ScrollView
           style={styles.feedSection}
+          {...feedImages.props}
           contentContainerStyle={{ paddingBottom: 100 }}
           keyboardShouldPersistTaps="handled"
           onScrollBeginDrag={() => {
@@ -2442,21 +2613,57 @@ const WorkspaceHomeScreen = ({
                       </Text>
                     </View>
                     <TouchableOpacity
-                      onPress={() => setReplyingTo(null)}
+                      disabled={imageBusy}
+                      onPress={() => {
+                        if (imageLock.current) return;
+                        imagePostId.current = null;
+                        setReplyingTo(null);
+                      }}
                       style={styles.cancelReplyBtn}
+                      accessibilityLabel="リプライを解除"
                     >
                       <Text style={styles.cancelReplyBtnText}>✕</Text>
                     </TouchableOpacity>
                   </View>
                 )}
 
+                {photos.length > 0 && (
+                  <View style={{ marginBottom: 8 }}>
+                    <Text style={{ fontSize: 12, marginBottom: 6 }}>
+                      {isOffline ? "画像は接続後に投稿できます" : `画像 ${photos.length}/3枚 ・ 保存期間3カ月 ・ 投稿後は差し替え不可`}
+                    </Text>
+                    <View style={{ flexDirection: "row", gap: 12 }}>
+                      {photos.map((asset, index) => (
+                        <View key={index}>
+                          <TouchableOpacity onPress={() => setPreview(asset.uri)} accessibilityLabel="添付画像を確認">
+                            <Image source={{ uri: asset.uri }} style={{ width: 72, height: 64, borderRadius: 6 }} />
+                          </TouchableOpacity>
+                          <TouchableOpacity disabled={imageBusy} accessibilityLabel={`画像${index + 1}を取り消す`}
+                            onPress={() => { imagePostId.current = null; setPhotos(photos.filter((_, i) => i !== index)); }}
+                            style={{ position: "absolute", right: -5, top: -5, backgroundColor: "#25354a", borderRadius: 14, padding: 5 }}>
+                            <Text style={{ color: "white" }}> × </Text>
+                          </TouchableOpacity>
+                        </View>
+                      ))}
+                    </View>
+                    {preview && <WorkspaceImageViewer image={preview} close={() => setPreview(null)} />}
+                  </View>
+                )}
                 <View style={styles.inputRow}>
+                  {imagesEnabled && !isOffline && photos.length < 3 && (
+                    <TouchableOpacity disabled={imageBusy} onPress={pickPhotos}
+                      accessibilityRole="button" accessibilityLabel="写真を添付"
+                      style={{ width: 44, height: 44, justifyContent: "center", opacity: imageBusy ? 0.4 : 1 }}>
+                      <PhotoIcon />
+                    </TouchableOpacity>
+                  )}
                   <TextInput
                     ref={mainInputRef}
+                    editable={!imageBusy}
                     style={styles.createPostInput}
                     placeholder={`# ${channelDisplayName(activeChannelObj)} に${isOffline ? "下書きを作成..." : "新しく投稿する..."}`}
                     value={newPostText}
-                    onChangeText={setNewPostText}
+                    onChangeText={text => { if (!imageLock.current) { imagePostId.current = null; setNewPostText(text); } }}
                     multiline
                   />
                   <TouchableOpacity
@@ -2467,10 +2674,10 @@ const WorkspaceHomeScreen = ({
                         styles.createPostButtonDisabled,
                     ]}
                     onPress={handleCreatePost}
-                    disabled={newPostText.trim() === ""}
+                    disabled={imageBusy || newPostText.trim() === "" || (photos.length > 0 && isOffline)}
                   >
                     <Text style={styles.createPostButtonText}>
-                      {isOffline ? "待機" : "投稿"}
+                      {imageBusy ? "処理中" : isOffline ? "待機" : "投稿"}
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -2606,20 +2813,22 @@ const WorkspaceHomeScreen = ({
                     <View style={styles.notifActionRow}>
                       <TouchableOpacity
                         style={styles.notifJumpBtn}
+                        disabled={imageBusy}
                         onPress={() => {
+                          if (imageLock.current) return;
                           setIsNotifModalVisible(false);
-                          handleManageNotification(n, "read");
                           const targetPost = posts.find(
                             (p) => p.id === n.postId,
                           );
                           if (targetPost) {
-                            const targetChannel = channels.find(
+                            const targetChannel = visibleChannels.find(
                               (c) => c.name === targetPost.channel,
                             );
-                            if (targetChannel)
-                              setActiveChannelId(targetChannel.id);
+                            if (targetChannel) moveToChannel(targetChannel.id, () => {
+                              handleManageNotification(n, "read");
+                              setExpandedPostId(n.postId);
+                            });
                           }
-                          setExpandedPostId(n.postId);
                         }}
                       >
                         <Text style={styles.notifJumpBtnText}>

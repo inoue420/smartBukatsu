@@ -7,6 +7,7 @@ import React, {
   useState,
 } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { setWorkspaceCacheAccount } from "./services/workspaceImageCache";
 import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
@@ -105,6 +106,7 @@ export function AuthProvider({ children }) {
   // Firebaseの認証状態を監視
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (u) => {
+      setWorkspaceCacheAccount(u?.uid);
       authUserRef.current = u || null;
       setPushRegistrationSession(u?.uid);
       teamSwitchRef.current = null;

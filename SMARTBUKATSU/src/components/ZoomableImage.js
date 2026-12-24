@@ -24,6 +24,8 @@ const ZoomableImage = ({
   style,
   resizeMode = "contain",
   onZoomChange,
+  onLoad,
+  onError,
 }) => {
   const pinchHandlerRef = useRef(null);
   const panHandlerRef = useRef(null);
@@ -144,6 +146,7 @@ const ZoomableImage = ({
   };
 
   const handleImageLoad = ({ nativeEvent }) => {
+    onLoad?.();
     const source = nativeEvent.source || {};
     imageSize.current = {
       width: Number(source.width) || 0,
@@ -206,6 +209,7 @@ const ZoomableImage = ({
                 style={styles.image}
                 resizeMode={resizeMode}
                 onLoad={handleImageLoad}
+                onError={onError}
               />
             </Animated.View>
           </PinchGestureHandler>

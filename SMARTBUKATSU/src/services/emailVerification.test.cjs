@@ -91,6 +91,7 @@ async function authHarness(storage = storageEnvironment(), existing = null, prof
     if (env.beforeSave) await env.beforeSave(); if (env.teamFailure) throw new Error("team offline");
     return { teamId: kind === "create" ? args[4]?.teamId || "new-team" : "joined-team" }; };
   const { AuthProvider } = load("src/AuthContext.js", { react: h.react,
+    "./services/workspaceImageCache": { setWorkspaceCacheAccount: idle },
     "./hooks/useTeamInvitation": { completeTeamInvitation: (...args) => calls.push(["completedInvitation", ...args]) },
     "@react-native-async-storage/async-storage": { __esModule: true, default: storage },
     "./utils/pendingRegistration": { createPendingRegistrationStore },

@@ -161,6 +161,7 @@ async function authHarness(profile = { activeTeamId: "a", teamIds: ["a", "b", "c
     getDocFromServer: async () => ({ exists: () => true, data: () => ({ role: "admin" }) }),
     setDoc: async () => {}, serverTimestamp: idle };
   const { AuthProvider } = load(path.join(root, "src/AuthContext.js"), { react: h.react,
+    "./services/workspaceImageCache": { setWorkspaceCacheAccount: idle },
     "./hooks/useTeamInvitation": { completeTeamInvitation: () => null },
     "./utils/registrationProfile": registrationProfile,
     "firebase/auth": { onAuthStateChanged: (_auth, fn) => { authCallback = u => { auth.currentUser = u; return fn(u); }; return idle; } }, "firebase/firestore": sdk,
