@@ -50,7 +50,12 @@ function screenHarness(screen, options = {}) {
     "../ads/adDiagnostics": { formatAdDiagnostics: () => "" },
     "../ads/adSettings": { DEFAULT_INTERSTITIAL_SETTINGS: {}, normalizeInterstitialSettings: (value) => value },
     "../constants/sportsCategories": { CUSTOM_SPORT_OPTIONS: [], SPORT_CATEGORIES: [], getCategoryLabel: () => "", getSportsForCategory: () => [] },
-    "../hooks/useWorkspaceReactions": { useWorkspaceReactions: () => ({}) },
+    "../hooks/useWorkspaceReactions": { useWorkspaceReactions: () => ({ ownReactions: {} }) },
+    "expo-image-picker": { launchImageLibraryAsync: async () => ({ assets: [{ uri: "local" }] }) },
+    "../services/workspacePostAttachmentService": {
+      newImagePostId: () => options.nextId(), submitWorkspaceImages: options.submitImages,
+    },
+    "../utils/contentModeration": { inspectUserContent: () => ({ blocked: false, warnings: [] }) },
     "../utils/workspaceReactions": require("../utils/workspaceReactions"),
     "../../functions/workspaceAudience": audience,
     "../utils/workspaceChannel": require('../utils/workspaceChannel'),
@@ -64,6 +69,8 @@ function screenHarness(screen, options = {}) {
       measuredOnSnapshot: (_name, _ref, next) => { next({ exists: () => true, data: () => ({ channels: options.channels || [] }) }); return idle; } },
   });
   Object.assign(modules["../services/firestoreService"], {
+    validateUserContent: async () => ({ warnings: [] }),
+    markWorkspacePostRead: async (...args) => writes.push(args),
     getWorkspacePostsForAudienceSync: async () => options.syncPosts || [],
     updateWorkspacePostAudiences: async (team, updates) => { audienceSyncs.push({ team, updates }); },
     ensureGeneralChannelMemberAudience: async (team) => { migrations.push(team); return false; },
@@ -193,6 +200,96 @@ test("roster members can view multiple memberships but cannot edit them", async 
   await h.press("👤 Member");
   assert.equal(h.all((node) => node.props?.accessibilityRole === "checkbox").length, 0);
   assert.equal(h.all((node) => node.type === "TouchableOpacity" && h.text(node).startsWith("基本情報を保存")).length, 0);
+});
+
+for (const os of ["android", "ios"]) test(os + ": photo failure retains draft, retry reuses ID and clears only after success", async () => {
+  const calls = [];
+  let next = 0;
+  const h = screenHarness("WorkspaceHomeScreen", {
+    os, nextId: () => String(++next),
+    submitImages: async (data, assets) => {
+      calls.push({ data, assets });
+      if (calls.length === 1) throw new Error("offline");
+    },
+  });
+  const attach = h.all(node => node.props?.accessibilityLabel === "写真を添付")[0];
+  assert.equal(attach.props.accessibilityRole, "button");
+  await attach.props.onPress();
+  h.render();
+  assert.equal(h.button("投稿").props.disabled, true);
+  h.change("# 全体連絡 に新しく投稿する...", "message");
+  await h.press("投稿");
+  assert.match(h.text(), /画像 1\/3/);
+  assert.equal(h.alerts.length, 1);
+  await h.press("投稿");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].data.postId, calls[1].data.postId);
+  assert.equal(calls[1].data.content, "message");
+  assert.equal(calls[1].assets.length, 1);
+  assert.doesNotMatch(h.text(), /画像 1\/3/);
+  assert.equal(h.button("投稿").props.disabled, true);
+});
+
+function imageBoard(options = {}) {
+  const channels = [{ id: "ch_1", name: "全体連絡" }, { id: "other", name: "別の連絡" }];
+  const h = screenHarness("WorkspaceHomeScreen", { channels, nextId: () => "draft", ...options });
+  h.props.posts = channels.map((channel, i) => ({
+    channelId: channel.id, channel: channel.name, id: "post" + i, status: "sent",
+    content: "content" + i, user: "Member", authorUid: "member", createdAt: Date.now(),
+    readBy: [], readByUids: [], readTargetUids: ["coach"], visibleToUids: ["coach"],
+    replies: [], reactions: {}, imageBatch: "images", attachments: [],
+  }));
+  h.props.navigation.setParams = params => { h.props.route.params = params; };
+  h.render();
+  h.menu = () => {
+    h.all(node => node.props?.delayLongPress === 300)[0].props.onLongPress();
+    h.render();
+  };
+  h.attach = async () => {
+    await h.all(node => node.props?.accessibilityLabel === "写真を添付")[0].props.onPress();
+    h.render();
+  };
+  return h;
+}
+
+test("notification navigation asks before dropping photos and clears the original quote only on approval", async () => {
+  const h = imageBoard();
+  h.menu();
+  await h.press("↩️ リプライする");
+  await h.attach();
+  for (const confirm of [false, true]) {
+    h.props.route = { params: { postId: "post1" } };
+    h.render();
+    const alert = h.alerts.at(-1);
+    assert.match(alert[0], /添付画像/);
+    assert.match(h.text(), /画像 1\/3/);
+    assert.match(h.text(), /へのリプライ/);
+    if (confirm) alert[2][1].onPress();
+    h.render();
+  }
+  assert.doesNotMatch(h.text(), /画像 1\/3|へのリプライ/);
+  assert.match(h.text(), /content1/);
+});
+
+test("while an image sends the menu and quote are locked; viewing a picture marks the card read", async () => {
+  let finish;
+  const h = imageBoard({ submitImages: () => new Promise(done => { finish = done; }) });
+  assert.equal(h.writes.length, 0);
+  h.all(n => n.type === "../components/WorkspacePostAttachments")[0].props.onViewed();
+  assert.equal(h.writes[0][1], "post0");
+  h.menu();
+  await h.press("↩️ リプライする");
+  await h.attach();
+  h.change("# 全体連絡 に新しく投稿する...", "message");
+  const sending = h.button("投稿").props.onPress();
+  await new Promise(resolve => setImmediate(resolve));
+  h.render();
+  h.menu();
+  assert.ok(h.button("@ メンションする").props.disabled);
+  assert.ok(h.button("↩️ リプライする").props.disabled);
+  assert.ok(h.all(n => n.props?.accessibilityLabel === "リプライを解除")[0].props.disabled);
+  finish();
+  await sending;
 });
 
 test("secondary groups control the rendered channel tabs and explicit clearing hides them", () => {

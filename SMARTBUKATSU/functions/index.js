@@ -1191,6 +1191,21 @@ exports.setUserBlocked = onCall(
   },
 );
 
+const { createWorkspaceImages } = require("./workspacePostAttachmentBackend");
+const workspaceImages = createWorkspaceImages({ firestore, getStorage, FieldValue, HttpsError, inspectUserContent });
+const imageOptions = { region: "asia-northeast1", maxInstances: 4 };
+exports.submitWorkspaceImages = onCall({ ...imageOptions, memory: "512MiB", concurrency: 1, timeoutSeconds: 120 }, workspaceImages.submit);
+exports.readWorkspaceImage = onCall({ ...imageOptions, concurrency: 8 }, workspaceImages.read);
+exports.cleanupWorkspacePostImages = onDocumentWritten({
+  ...imageOptions, document: "teams/{teamId}/workspacePosts/{postId}", retry: true,
+}, workspaceImages.postChanged);
+exports.cleanupWorkspaceChannelImages = onDocumentWritten({
+  ...imageOptions, document: "teams/{teamId}", retry: true, timeoutSeconds: 540,
+}, workspaceImages.teamChanged);
+exports.expireWorkspaceImages = onSchedule({
+  region: "asia-northeast1", schedule: "every 15 minutes", timeoutSeconds: 540,
+}, workspaceImages.cleanup);
+
 exports.validateUserContent = onCall(
   {
     region: "asia-northeast1",
@@ -2216,7 +2231,7 @@ exports.deleteTeam = onCall(
 
       const bucket = getStorage().bucket();
       const attachmentFileResults = await Promise.all(
-        ["calendarAttachments", "dailyReportAttachments", "tacticalNoteAttachments"].map((root) =>
+        ["calendarAttachments", "dailyReportAttachments", "tacticalNoteAttachments", "workspacePostAttachments"].map((root) =>
           bucket.getFiles({ prefix: `${root}/${teamId}/` }),
         ),
       );
