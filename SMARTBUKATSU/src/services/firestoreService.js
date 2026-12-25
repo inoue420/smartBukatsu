@@ -484,6 +484,33 @@ export async function updateProject(teamId, projectId, updateData) {
   );
 }
 
+// Check the original values inside the transaction, including on automatic retries.
+export async function saveVideoProjectEdit(teamId, projectId, changes, initial, canEdit) {
+  const ref = doc(db, "teams", teamId, "projects", projectId);
+  return runTransaction(db, async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    const video = snapshot.data();
+    if (!snapshot.exists() || !canEdit({ ...video, id: projectId })) {
+      return { status: "unavailable" };
+    }
+    const editsGroup = "tagGroupId" in changes;
+    if (("title" in changes && video.title !== initial.title) ||
+        (editsGroup && (video.tagGroupId || null) !== initial.tagGroupId)) {
+      return { status: "conflict" };
+    }
+    const patch = { ...changes };
+    if (editsGroup && changes.tagGroupId) {
+      const group = await transaction.get(doc(db, "teams", teamId, "tagGroups", changes.tagGroupId));
+      if (!group.exists() || group.data().status === "deleted") return { status: "missing-group" };
+      patch.tagGroupName = group.data().name;
+      patch.quickTags = group.data().tags || changes.quickTags;
+    }
+    if (!canEdit({ ...video, id: projectId })) return { status: "unavailable" };
+    transaction.update(ref, { ...patch, updatedAt: serverTimestamp() });
+    return { status: "saved", patch };
+  });
+}
+
 export async function deleteProject(teamId, projectId) {
   if (!teamId || !projectId) return;
   const projectRef = doc(db, "teams", teamId, "projects", projectId);

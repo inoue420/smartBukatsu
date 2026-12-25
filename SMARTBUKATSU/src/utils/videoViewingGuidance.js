@@ -14,9 +14,13 @@ function canManageViewingProject(viewer) {
       Boolean(viewer.canUploadVideos || viewer.canEditTags));
 }
 
+function canViewVideo(video, role) {
+  return Boolean(video?.id && video.status !== "deleted" &&
+    (video.participants !== "coach" || ["owner", "admin", "staff"].includes(role)));
+}
+
 function canUseViewingVideo(video, viewer) {
-  return Boolean(video?.id && video.status !== "deleted" && video.videoUrl) &&
-    !(["member", "captain"].includes(viewer.userRole) && video.participants === "coach");
+  return canViewVideo(video, viewer.userRole) && Boolean(video.videoUrl);
 }
 
 function hasViewingTags(video, viewer) {
@@ -30,4 +34,4 @@ function ownPrivateTagCount(videos, viewer) {
   ).length, 0);
 }
 
-module.exports = { viewingPermissions, canManageViewingProject, canUseViewingVideo, hasViewingTags, ownPrivateTagCount };
+module.exports = { viewingPermissions, canManageViewingProject, canViewVideo, canUseViewingVideo, hasViewingTags, ownPrivateTagCount };
