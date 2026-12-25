@@ -16,6 +16,7 @@ import {
   ensureNotificationSummary,
   ensurePushTokenOwnership,
   markNotificationRead,
+  markNotificationsRead,
   registerPushToken,
   saveNotificationPreferences,
   setApplicationBadge,
@@ -383,6 +384,8 @@ export function NotificationProvider({ children }) {
     }
   }, [preferences, user]);
 
+  const readNotifications = useCallback((ids) => markNotificationsRead(user?.uid, ids), [user?.uid]);
+
   const dismissNotification = useCallback(async (notificationId) => {
     await dismissNotificationRemote(notificationId);
   }, []);
@@ -404,6 +407,7 @@ export function NotificationProvider({ children }) {
       pushRegistrationError,
       isSavingPreferences,
       openNotification,
+      readNotifications,
       dismissNotification,
       updatePreferences,
       enablePushNotifications,
@@ -425,6 +429,7 @@ export function NotificationProvider({ children }) {
       pushRegistrationError,
       isSavingPreferences,
       openNotification,
+      readNotifications,
       dismissNotification,
       updatePreferences,
       enablePushNotifications,

@@ -150,6 +150,27 @@ test("summary listener preserves buckets; authenticated repair calls only the ex
   stop(); assert.equal(stopped, true);
 });
 
+test("bulk read sends explicit scope and stops when the signed-in account changes", async () => {
+  const calls = [], auth = { currentUser: { uid: "a" } };
+  const service = load("notificationService.js", {
+    "@react-native-async-storage/async-storage": {}, "react-native": {}, "expo-notifications": {},
+    "firebase/firestore": {}, "./firestoreSubscription": {}, "../firebase": { auth },
+    "../notifications/notificationConfig": client,
+    "firebase/functions": { httpsCallable: (_, name) => async data => {
+      assert.equal(name, "markNotificationsRead");
+      calls.push(plain(data));
+      return { data: { updatedCount: data.notificationIds?.length || 2 } };
+    } },
+  });
+  assert.equal(await service.markNotificationsRead("a"), 2);
+  assert.deepEqual(calls[0], { expectedUid: "a", mode: "all" });
+  assert.equal(await service.markNotificationsRead("a", ["one"]), 1);
+  assert.deepEqual(calls[1], { expectedUid: "a", mode: "selected", notificationIds: ["one"] });
+  auth.currentUser.uid = "b";
+  await assert.rejects(service.markNotificationsRead("a"));
+  assert.equal(calls.length, 2);
+});
+
 for (const os of ["android", "ios"]) {
   test(`${os}: preparation is authenticated, coalesced, and waits for server support`, async () => {
     const auth = { currentUser: { uid: "synthetic" } }, calls = [];
