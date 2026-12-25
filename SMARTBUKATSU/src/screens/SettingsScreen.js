@@ -177,6 +177,8 @@ const SettingsScreen = ({
   tacticalPlayerSettingsReady = false,
   calendarWeekStartsOnMonday = false,
   calendarSettingsReady = false,
+  videoLinkReady = false,
+  videoLinkVisible = false,
   setUserProfiles,
   posts = [],
   setPosts,
@@ -486,6 +488,7 @@ const SettingsScreen = ({
   const [expanded, setExpanded] = useState({
     teamInfo: false,
     absence: false,
+    videoLink: false,
     dailyReportComments: false,
     tacticalPlayers: false,
     calendar: false,
@@ -535,6 +538,16 @@ const SettingsScreen = ({
 
   const calendarSettingsScope = JSON.stringify([activeTeamId, user?.uid]);
   const calendarSettingsScopeRef = useRef(calendarSettingsScope);
+  const [videoLinkDraft, setVideoLinkDraft] = useState(videoLinkVisible);
+  const [savingVideoLink, setSavingVideoLink] = useState(false);
+  const videoLinkSave = useRef(null);
+  useEffect(() => {
+    videoLinkSave.current = null;
+    setSavingVideoLink(false);
+  }, [calendarSettingsScope]);
+  useEffect(() => {
+    setVideoLinkDraft(videoLinkVisible);
+  }, [calendarSettingsScope, videoLinkVisible, videoLinkReady]);
   calendarSettingsScopeRef.current = calendarSettingsScope;
   const tacticalPlayerSave = useRef(null);
   const [savingTacticalPlayers, setSavingTacticalPlayers] = useState(null);
@@ -1361,6 +1374,25 @@ const SettingsScreen = ({
       if (absenceDeadlineSaveRef.current === request) {
         absenceDeadlineSaveRef.current = null;
         setIsSavingAbsenceDeadline(false);
+      }
+    }
+  };
+
+  const handleSaveVideoLink = async () => {
+    if (!isStaffOrAbove || !activeTeamId || !videoLinkReady || videoLinkSave.current) return;
+    const request = { scope: calendarSettingsScope };
+    videoLinkSave.current = request;
+    const isCurrent = () => videoLinkSave.current === request && calendarSettingsScopeRef.current === request.scope;
+    try {
+      setSavingVideoLink(true);
+      await updateDoc(doc(db, "teams", activeTeamId), { videoLinkVisible: videoLinkDraft });
+      if (isCurrent()) Alert.alert("保存完了", "動画リンクの表示設定を保存しました。");
+    } catch {
+      if (isCurrent()) Alert.alert("保存エラー", "権限と通信状態を確認し、もう一度保存してください。");
+    } finally {
+      if (isCurrent()) {
+        videoLinkSave.current = null;
+        setSavingVideoLink(false);
       }
     }
   };
@@ -2233,6 +2265,41 @@ const SettingsScreen = ({
                     <ActivityIndicator color="#fff" />
                   ) : (
                     <Text style={styles.saveBtnText}>不参加者詳細の表示設定を保存</Text>
+                  )}
+                </TouchableOpacity>
+              </SectionCard>
+
+              <SectionCard
+                isExp={expanded.videoLink}
+                onToggle={() => toggleSection("videoLink")}
+                title="🎬 動画設定"
+              >
+                <View style={styles.switchRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.thresholdLabel}>動画リンクを表示</Text>
+                    <Text style={styles.switchSubLabel}>
+                      監督・管理者・スタッフが動画編集の歯車からリンクをコピーしたり、LINEで送ったりできます。
+                    </Text>
+                  </View>
+                  <Switch
+                    accessibilityLabel="動画リンクを表示"
+                    value={videoLinkDraft}
+                    onValueChange={setVideoLinkDraft}
+                    disabled={!videoLinkReady || savingVideoLink}
+                    trackColor={{ false: "#d9d9d9", true: "#3498db" }}
+                  />
+                </View>
+                <Text style={styles.subText}>
+                  公開設定によってはチーム外の方も視聴できます。オフに戻しても共有済みのリンクは無効になりません。
+                </Text>
+                <TouchableOpacity
+                  style={[styles.saveBtn, { backgroundColor: "#3498db", marginTop: 12 },
+                    (!videoLinkReady || savingVideoLink) && { opacity: 0.7 }]}
+                  onPress={handleSaveVideoLink}
+                  disabled={!videoLinkReady || savingVideoLink}
+                >
+                  {savingVideoLink ? <ActivityIndicator color="#fff" /> : (
+                    <Text style={styles.saveBtnText}>動画リンクの表示設定を保存</Text>
                   )}
                 </TouchableOpacity>
               </SectionCard>

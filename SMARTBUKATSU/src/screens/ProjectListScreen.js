@@ -20,6 +20,7 @@ import {
   StatusBar,
   useWindowDimensions,
   Keyboard,
+  Linking,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Video, ResizeMode } from "expo-av";
@@ -230,6 +231,7 @@ const ProjectListScreen = ({
   currentUser,
   currentUserUid = "",
   projects: baseProjects,
+  videoLinkVisible = false,
   history = null,
   highlightHistory = null,
   setProjects,
@@ -1567,6 +1569,35 @@ const ProjectListScreen = ({
         },
       ],
     );
+  };
+
+  const shareProject = isEditModalVisible && canManageProject && videoLinkVisible === true
+    ? projects.find((project) => project.id === editingProject?.id)
+    : null;
+  const shareUrl = inspectVideoUrl(shareProject?.videoUrl)?.canRegister
+    ? shareProject.videoUrl.trim() : "";
+
+  const copyVideoLink = async () => {
+    if (!shareUrl) return;
+    try {
+      if (await ExpoClipboard.setStringAsync(shareUrl)) {
+        Alert.alert("コピー完了", "動画リンクをコピーしました。");
+        return;
+      }
+    } catch {
+      // The URL remains selectable for manual copying.
+    }
+    Alert.alert("コピーできませんでした", "動画リンクを長押ししてコピーしてください。");
+  };
+
+  const shareVideoOnLine = async () => {
+    if (!shareUrl) return;
+    try {
+      const message = ["【Smart BUKATSU】", shareProject.title, shareUrl].filter(Boolean).join("\n");
+      await Linking.openURL(`https://line.me/R/share?text=${encodeURIComponent(message)}`);
+    } catch {
+      Alert.alert("LINEを開けませんでした", "「リンクをコピー」をご利用ください。");
+    }
   };
 
   const handleOpenEditProject = (item) => {
@@ -2967,11 +2998,16 @@ const ProjectListScreen = ({
         visible={isEditModalVisible}
         transparent={true}
         animationType="fade"
+        onRequestClose={() => setIsEditModalVisible(false)}
       >
-        <View style={styles.modalOverlay}>
-          <KeyboardAvoidingView
-            behavior={Platform.OS === "ios" ? "padding" : "height"}
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          style={styles.modalOverlay}
+        >
+          <ScrollView
             style={styles.editProjectModalContent}
+            contentContainerStyle={{ padding: 20 }}
+            keyboardShouldPersistTaps="handled"
           >
             <Text style={styles.modalTitle}>動画の編集</Text>
 
@@ -3010,6 +3046,21 @@ const ProjectListScreen = ({
               })}
             </View>
 
+            {Boolean(shareUrl) && (
+              <View style={styles.videoLinkSection}>
+                <Text style={styles.label}>動画リンク</Text>
+                <Text selectable style={styles.videoLinkText}>{shareUrl}</Text>
+                <TouchableOpacity accessibilityRole="button" style={styles.videoLinkButton} onPress={copyVideoLink}>
+                  <Text style={styles.submitBtnText}>リンクをコピー</Text>
+                </TouchableOpacity>
+                <TouchableOpacity accessibilityRole="button"
+                  style={[styles.videoLinkButton, { backgroundColor: "#087F42" }]} onPress={shareVideoOnLine}>
+                  <Text style={styles.submitBtnText}>LINEで送る</Text>
+                </TouchableOpacity>
+                <Text style={styles.videoLinkHint}>LINEが開かない場合は「リンクをコピー」をご利用ください。</Text>
+              </View>
+            )}
+
             <TouchableOpacity
               style={styles.editProjectDeleteBtn}
               onPress={handleDeleteProjectFromEdit}
@@ -3033,8 +3084,8 @@ const ProjectListScreen = ({
                 <Text style={styles.submitBtnText}>変更を保存</Text>
               </TouchableOpacity>
             </View>
-          </KeyboardAvoidingView>
-        </View>
+          </ScrollView>
+        </KeyboardAvoidingView>
       </Modal>
     </SafeAreaView>
   );
@@ -3642,9 +3693,16 @@ const styles = StyleSheet.create({
   editProjectModalContent: {
     backgroundColor: "#fff",
     borderRadius: 12,
-    padding: 20,
+    flexGrow: 0,
+    maxHeight: "90%",
     width: "85%",
   },
+  videoLinkSection: { marginBottom: 18 },
+  videoLinkText: { color: "#24578a", fontSize: 14, lineHeight: 20 },
+  videoLinkButton: {
+    backgroundColor: "#2069AD", alignItems: "center", padding: 12, marginTop: 10, borderRadius: 8,
+  },
+  videoLinkHint: { fontSize: 12, lineHeight: 18, color: "#566270", marginTop: 8 },
   editProjectInput: {
     borderWidth: 1,
     borderColor: "#ddd",

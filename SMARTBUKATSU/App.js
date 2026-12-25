@@ -149,6 +149,7 @@ function AppContent() {
   const [dailyReportCommentSettings, setDailyReportCommentSettings] = useState(null);
   const [tacticalPlayerSettings, setTacticalPlayerSettings] = useState(null);
   const [calendarSettings, setCalendarSettings] = useState(null);
+  const [videoLinkSettings, setVideoLinkSettings] = useState(null);
   const [isOffline, setIsOffline] = useState(false);
   const [posts, setPosts] = useState([]);
   const [currentScreen, setCurrentScreen] = useState("WorkspaceHome");
@@ -203,6 +204,9 @@ function AppContent() {
     calendarSettings?.teamId === activeTeamId && calendarSettings?.uid === user?.uid);
   const calendarWeekStartsOnMonday = calendarSettingsReady && calendarSettings.mondayStart === true;
   const calendarFirstDay = calendarWeekStartsOnMonday ? 1 : 0;
+  const videoLinkReady = Boolean(authorized && videoLinkSettings?.teamId === activeTeamId &&
+    videoLinkSettings?.uid === user?.uid);
+  const videoLinkVisible = videoLinkReady && videoLinkSettings.enabled === true;
   const calendarWindow = useMemo(() => monthWindow(calendarMonth, calendarFirstDay),
     [calendarMonth, calendarFirstDay]);
   const reportScope = useMemo(() => dailyReportScope(
@@ -408,6 +412,7 @@ function AppContent() {
     setDailyReportCommentSettings(null);
     setTacticalPlayerSettings(null);
     setCalendarSettings(null);
+    setVideoLinkSettings(null);
     if (authorized) {
       let active = true;
       const unsubTeam = subscribeTeamData(activeTeamId, (data) => {
@@ -418,6 +423,8 @@ function AppContent() {
           enabled: data?.tacticalPlayerConversationsEnabled === true });
         setCalendarSettings({ teamId: activeTeamId, uid: user.uid,
           mondayStart: data?.calendarWeekStartsOnMonday === true });
+        setVideoLinkSettings({ teamId: activeTeamId, uid: user.uid,
+          enabled: data?.videoLinkVisible === true });
         if (data) {
           setMembershipBatchPending(data.membershipBatchPending === true);
           setTeamName(data.name || "名称未設定のチーム");
@@ -716,6 +723,7 @@ function AppContent() {
               {(props) => (
                 <ProjectListScreen
                   {...props}
+                  videoLinkVisible={videoLinkVisible}
                   key={activeTeamId}
                   history={optimize ? projectHistory : null}
                   highlightHistory={optimize ? highlightHistory : null}
@@ -803,6 +811,8 @@ function AppContent() {
                   membershipBatchPending={membershipBatchPending}
                   calendarWeekStartsOnMonday={calendarWeekStartsOnMonday}
                   calendarSettingsReady={calendarSettingsReady}
+                  videoLinkReady={videoLinkReady}
+                  videoLinkVisible={videoLinkVisible}
                   dailyReportCommentsEnabled={dailyReportCommentsEnabled}
                   dailyReportCommentSettingsReady={dailyReportCommentSettingsReady}
                   tacticalPlayerConversationsEnabled={tacticalPlayerConversationsEnabled}
