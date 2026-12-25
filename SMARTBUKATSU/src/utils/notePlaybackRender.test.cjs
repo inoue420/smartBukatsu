@@ -142,7 +142,7 @@ function mountNote(os, overrides = {}) {
   const native = new Proxy({
     StyleSheet: { create: (v) => v, absoluteFillObject: {} }, Platform: { OS: os },
     useWindowDimensions: () => overrides.windowDimensions?.() || ({ width: 390, height: 844 }), Keyboard: { dismiss() {} },
-    Alert: { alert() {} }, BackHandler: overrides.backHandler,
+    Alert: { alert: overrides.alert || (() => {}) }, BackHandler: overrides.backHandler,
   }, { get: (target, name) => target[name] ?? name });
   const modules = {
     react: { __esModule: true, default: react, ...react,
@@ -171,7 +171,12 @@ function mountNote(os, overrides = {}) {
     "../utils/clipPlaybackTransition": require("./clipPlaybackTransition"),
     "../utils/youtubePlaybackRateBridge": require("./youtubePlaybackRateBridge"),
     "../utils/videoUrl": require("./videoUrl"),
-    "../utils/tacticalNotes": require("./tacticalNotes"), "../services/firestoreService": { updateProject: overrides.updateProject },
+    "../utils/tacticalNotes": require("./tacticalNotes"), "../services/firestoreService": {
+      saveVideoProjectEdit: overrides.saveVideoProjectEdit || (async (team, id, changes) => {
+        await overrides.updateProject(team, id, changes);
+        return { status: "saved", patch: changes };
+      }),
+    },
     "../services/recordedTagService": { saveProjectRecordedTag: overrides.saveProjectRecordedTag },
   };
   const module = { exports: {} };
@@ -230,7 +235,176 @@ function mountNote(os, overrides = {}) {
     get renders() { return renders; } };
 }
 
+function mountVideoEdit(os, profile, overrides = {}) {
+  const screen = mountNote(os, {
+    notePlayback: null, registrationEnabled: true, highlightProjects: [], videoLinkVisible: true,
+    projects: [{ id: "video", title: "試合", createdBy: "member", tagGroupId: "old",
+      videoUrl: "https://www.youtube.com/watch?v=abcdefghijk" }],
+    userProfiles: { member: { uid: "member", ...profile } },
+    setProjects: (update) => screen.updateProps({ projects: update(screen.props.projects) }),
+    ...overrides,
+  });
+  screen.render();
+  const gear = (createdBy, teamId = "team") => {
+    const list = screen.find((node) => node.type === "FlatList");
+    const project = { ...screen.props.projects[0], createdBy, teamId };
+    const card = list.props.renderItem({ item: { kind: "project", project } });
+    return screen.find((node) => node.props?.accessibilityLabel === "「試合」の動画を編集", card);
+  };
+  const modal = () => screen.find((node) => node.type === "Modal" && node.props.visible &&
+    screen.find((child) => child.props?.placeholder === "動画名", node));
+  const label = (value) => screen.find((node) => node.type === "Text" && node.children.includes(value), modal());
+  const button = (value) => screen.find((node) => node.type === "TouchableOpacity" &&
+    node.children.some((child) => child?.children?.includes(value)), modal());
+  return { screen, gear, modal, label, button };
+}
+
 for (const os of ["android", "ios"]) {
+  test(`${os}: video edit access separates title, tag list, deletion and link sharing`, () => {
+    for (const role of ["owner", "admin", "staff", "captain", "guardian", "member", "alumni"]) {
+      for (const canEditTags of [false, true]) for (const canUploadVideos of [false, true]) {
+        const { screen, gear, label, modal } = mountVideoEdit(os, { role, canEditTags, canUploadVideos });
+        const manager = ["owner", "admin", "staff"].includes(role);
+        const tags = manager || role === "captain" || (role !== "alumni" && canEditTags);
+        const own = tags || (role !== "alumni" && canUploadVideos);
+        assert.equal(Boolean(gear("member")), own);
+        assert.equal(Boolean(gear("other")), tags);
+        assert.equal(Boolean(gear(undefined)), tags);
+        assert.equal(gear("member", "another-team"), null);
+        if (own) {
+          gear("member").props.onPress(); screen.render();
+          assert.ok(modal());
+          assert.equal(Boolean(label("タグリスト")), tags);
+          assert.equal(Boolean(label("🗑️ この動画を消去する")), manager);
+          assert.equal(Boolean(label("リンクをコピー")), manager);
+          screen.updateProps({ videoLinkVisible: false }); screen.render();
+          assert.equal(label("リンクをコピー"), null);
+        }
+        screen.unmount();
+      }
+    }
+  });
+
+  test(`${os}: uploader can retry a failed rename without rewriting tags`, async () => {
+    const writes = [], alerts = [];
+    const { screen, gear, modal, button } = mountVideoEdit(os, { role: "guardian", canUploadVideos: true }, {
+      alert: (title) => alerts.push(title),
+      updateProject: async (team, id, changes) => {
+        writes.push([team, id, { ...changes }]);
+        if (writes.length === 1) throw new Error("offline");
+      },
+    });
+    gear("member").props.onPress(); screen.render();
+    const title = () => screen.find((node) => node.props?.placeholder === "動画名", modal());
+    title().props.onChangeText(" 新しい名前 "); screen.render();
+    await button("変更を保存").props.onPress(); screen.render();
+    assert.deepEqual(alerts, ["保存できませんでした"]);
+    assert.equal(title().props.value, " 新しい名前 ");
+    assert.equal(screen.props.projects[0].title, "試合");
+    await button("変更を保存").props.onPress(); screen.render();
+    assert.deepEqual(writes[1], ["team", "video", { title: "新しい名前" }]);
+    assert.equal(screen.props.projects[0].title, "新しい名前");
+    assert.equal(screen.props.projects[0].tagGroupId, "old");
+    assert.equal(modal(), null);
+    screen.unmount();
+  });
+
+  test(`${os}: a tag editor can change another uploader's tag list`, async () => {
+    const writes = [];
+    const { screen, gear, button } = mountVideoEdit(os, { role: "member", canEditTags: true }, {
+      projects: [{ id: "video", title: "試合", createdBy: "other", tagGroupId: "old" }],
+      tagGroups: [{ id: "new", name: "試合用", tags: ["得点"] }],
+      updateProject: async (team, id, changes) => writes.push([team, id, { ...changes }]),
+    });
+    gear("other").props.onPress(); screen.render();
+    button("試合用").props.onPress(); screen.render();
+    await button("変更を保存").props.onPress(); screen.render();
+    assert.deepEqual(writes, [["team", "video", {
+      tagGroupId: "new", tagGroupName: "試合用", quickTags: ["得点"],
+    }]]);
+    screen.unmount();
+  });
+
+  test(`${os}: permission loss closes video edit and invalidates an earlier save`, async () => {
+    let writes = 0;
+    const { screen, gear, modal, button } = mountVideoEdit(os, { role: "member", canEditTags: true },
+      { updateProject: async () => { writes++; } });
+    gear("member").props.onPress(); screen.render();
+    const save = button("変更を保存").props.onPress;
+    screen.updateProps({ userProfiles: { member: { uid: "member", role: "member" } } }); screen.render();
+    assert.equal(modal(), null);
+    await save();
+    assert.equal(writes, 0);
+    screen.unmount();
+  });
+
+  test(`${os}: coach-only and deleted videos disappear and invalidate open edits`, async () => {
+    for (const change of [{ participants: "coach" }, { status: "deleted" }]) {
+      const writes = [];
+      const { screen, gear, modal, button } = mountVideoEdit(os, { role: "guardian", canEditTags: true },
+        { updateProject: async (...args) => writes.push(args) });
+      gear("member").props.onPress(); screen.render();
+      screen.find((n) => n.props?.placeholder === "動画名", modal()).props.onChangeText("変更");
+      screen.render();
+      const save = button("変更を保存").props.onPress;
+      screen.updateProps({ projects: [{ ...screen.props.projects[0], ...change }] }); screen.render();
+      assert.equal(modal(), null);
+      assert.equal(gear("member"), null);
+      assert.equal(screen.find((n) => n.type === "FlatList").props.data.length, 0);
+      await save();
+      assert.equal(writes.length, 0);
+      screen.unmount();
+    }
+  });
+
+  test(`${os}: pending rename blocks back, cancel and duplicate save, and reports a late failure`, async () => {
+    const alerts = [];
+    let fail, count = 0;
+    const { screen, gear, modal, button } = mountVideoEdit(os, { role: "guardian", canUploadVideos: true }, {
+      alert: (title) => alerts.push(title),
+      updateProject: () => new Promise((_, reject) => { count++; fail = reject; }),
+    });
+    gear("member").props.onPress(); screen.render();
+    screen.find((n) => n.props?.placeholder === "動画名", modal()).props.onChangeText("変更");
+    screen.render();
+    const save = button("変更を保存").props.onPress;
+    const task = save(); screen.render();
+    assert.ok(button("キャンセル").props.disabled);
+    button("キャンセル").props.onPress(); modal().props.onRequestClose(); await save(); screen.render();
+    assert.equal(count, 1);
+    [...screen.timeouts.values()].find((t) => t.delay === 8000).fn(); screen.render();
+    assert.ok(screen.find((n) => n.props?.accessibilityLiveRegion === "polite", modal()));
+    fail(new Error("offline")); await task; screen.render();
+    assert.ok(modal());
+    assert.deepEqual(alerts, ["保存できませんでした"]);
+    screen.unmount();
+  });
+
+  test(`${os}: no-op and removed tag selections do not write, conflicts are reported`, async () => {
+    const alerts = [], writes = [];
+    const { screen, gear, modal, button } = mountVideoEdit(os, { role: "member", canEditTags: true }, {
+      alert: (...args) => alerts.push(args),
+      tagGroups: [{ id: "new", name: "試合用", tags: ["得点"] }],
+      saveVideoProjectEdit: async (...args) => { writes.push(args); return { status: "conflict" }; },
+    });
+    gear("member").props.onPress(); screen.render();
+    await button("変更を保存").props.onPress(); screen.render();
+    gear("member").props.onPress(); screen.render();
+    button("試合用").props.onPress(); screen.updateProps({ tagGroups: [] }); screen.render();
+    await button("変更を保存").props.onPress(); screen.render();
+    assert.ok(modal());
+    assert.match(alerts[0][0], /選び直/);
+    assert.equal(writes.length, 0);
+    button("キャンセル").props.onPress(); screen.render();
+    gear("member").props.onPress(); screen.render();
+    screen.find((n) => n.props?.placeholder === "動画名", modal()).props.onChangeText("変更");
+    screen.render();
+    await button("変更を保存").props.onPress(); screen.render();
+    assert.match(alerts[1][1], /ほかの人/);
+    assert.equal(writes.length, 1);
+    assert.equal(screen.props.projects[0].title, "試合");
+    screen.unmount();
+  });
   test(`${os}: a conversation starts the linked scene, controls it in landscape, and exits to the conversation`, async () => {
     const fixture = playbackFixture("youtube"), scene = fixture.notePlayback.clips[1];
     let receive, closed = 0;

@@ -49,7 +49,7 @@ import { useVideoFullscreenOrientation } from "../hooks/useVideoFullscreenOrient
 import { saveProjectRecordedTag } from "../services/recordedTagService";
 import { YOUTUBE_PLAYBACK_RATE_BRIDGE } from "../utils/youtubePlaybackRateBridge";
 import { inspectVideoUrl } from "../utils/videoUrl";
-import { canManageViewingProject, hasViewingTags, viewingPermissions } from "../utils/videoViewingGuidance";
+import { canManageViewingProject, canViewVideo, hasViewingTags, viewingPermissions } from "../utils/videoViewingGuidance";
 import { canReadNotes, noteClipKey, toggleNoteClipSelection, buildNoteClips, buildNotePlaybackClips } from "../utils/tacticalNotes";
 import {
   createProject,
@@ -57,7 +57,7 @@ import {
   deleteHighlightProject,
   deleteProject,
   updateHighlightProject,
-  updateProject,
+  saveVideoProjectEdit,
 } from "../services/firestoreService";
 
 // ★ 追加：不足していたCOLORS定義
@@ -345,10 +345,6 @@ const ProjectListScreen = ({
   const viewingAccess = viewingPermissions(userRole, canUploadVideos);
   const canManageHighlightProject = canManageViewingProject(viewingViewer);
 
-  const activeProjects = useMemo(() => {
-    return projects.filter((p) => p.status !== "deleted");
-  }, [projects]);
-
   const [expandedProjectTypes, setExpandedProjectTypes] = useState({});
   const [expandedProjectMonths, setExpandedProjectMonths] = useState({});
   const [expandedHighlightTypes, setExpandedHighlightTypes] = useState({});
@@ -365,15 +361,10 @@ const ProjectListScreen = ({
   const [isSavingHighlightProjectEdit, setIsSavingHighlightProjectEdit] =
     useState(false);
 
-  const visibleProjects = useMemo(() => {
-    return activeProjects.filter(
-      (project) =>
-        !(
-          ["member", "captain"].includes(userRole) &&
-          project.participants === "coach"
-        ),
-    );
-  }, [activeProjects, userRole]);
+  const visibleProjects = useMemo(() => projects.filter((project) =>
+    canViewVideo(project, userRole) && (!project.teamId || project.teamId === activeTeamId)
+  ), [projects, userRole, activeTeamId]);
+  const visibleVideoIds = useMemo(() => new Set(visibleProjects.map((p) => p.id)), [visibleProjects]);
 
   const taggedViewingVideos = visibleProjects.filter((video) => hasViewingTags(video, viewingViewer));
   const viewingRevision = JSON.stringify(baseHighlightProjects.map((item) => [item.id, item.status, item.videoIds]));
@@ -386,10 +377,7 @@ const ProjectListScreen = ({
     () => groupProjectsByTypeAndMonth(visibleProjects),
     [visibleProjects],
   );
-  const highlightVideoGroups = useMemo(
-    () => groupProjectsByTypeAndMonth(activeProjects),
-    [activeProjects],
-  );
+  const highlightVideoGroups = projectGroups;
   const projectHierarchyRows = useMemo(
     () =>
       buildProjectHierarchyRows(
@@ -507,9 +495,9 @@ const ProjectListScreen = ({
   }, [activeTeamId, focused, referenceIds, referenceRetry, subscribePlaybackSources, conversationPlayback]);
 
   const highlightClipProjects = useMemo(() => {
-    if (!selectedHighlightProject) return projects;
-    return projects.filter((p) => selectedHighlightVideoIds.has(p.id));
-  }, [projects, selectedHighlightProject, selectedHighlightVideoIds]);
+    if (!selectedHighlightProject) return visibleProjects;
+    return visibleProjects.filter((p) => selectedHighlightVideoIds.has(p.id));
+  }, [visibleProjects, selectedHighlightProject, selectedHighlightVideoIds]);
 
   // ==========================================
   // プロジェクト（プレイリスト）用ステート
@@ -519,7 +507,7 @@ const ProjectListScreen = ({
 
   const { allClips, availableTags } = useMemo(() => {
     if (notePlayback) {
-      const sources = conversationPlayback ? referencedProjects.filter((project) => project.participants !== "coach") : projects;
+      const sources = conversationPlayback ? referencedProjects.filter((project) => project.participants !== "coach") : visibleProjects;
       const allClips = buildNotePlaybackClips(notePlayback, sources);
       return { allClips: conversationPlayback ? allClips.map((clip) => {
         const source = sources.find((project) => project.id === clip.projectId);
@@ -586,7 +574,7 @@ const ProjectListScreen = ({
 
     clips.sort((a, b) => a.start - b.start);
     return { allClips: clips, availableTags: Array.from(tagSet).sort() };
-  }, [highlightClipProjects, displayUserName, currentUserUid, getProjectTagGroup, notePlayback, projects,
+  }, [highlightClipProjects, displayUserName, currentUserUid, getProjectTagGroup, notePlayback, visibleProjects,
     conversationPicker, conversationPlayback, referencedProjects]);
 
   const currentClips = useMemo(() => {
@@ -669,8 +657,18 @@ const ProjectListScreen = ({
     youtubeReadyPlayer === youtubeRef.current;
   const [nativeLoadVersion, setNativeLoadVersion] = useState(0);
   const youtubeTimeRequestRef = useRef(null);
-  const [isEditModalVisible, setIsEditModalVisible] = useState(false);
-  const [editingProject, setEditingProject] = useState(null);
+  const [videoEdit, setVideoEdit] = useState(null);
+  const currentVideoEdit = useRef(null);
+  const [savingSession, setSavingSession] = useState(null);
+  const savingVideoEdit = Boolean(videoEdit && savingSession === videoEdit);
+  const [slowVideoSave, setSlowVideoSave] = useState(false);
+  const pendingVideoEdit = useRef(null);
+  useEffect(() => {
+    setSlowVideoSave(false);
+    if (!savingVideoEdit) return;
+    const timer = setTimeout(() => setSlowVideoSave(true), 8000);
+    return () => clearTimeout(timer);
+  }, [savingVideoEdit]);
   const [editTitle, setEditTitle] = useState("");
 
   const { openLandscape, closeLandscape: closeLandscapeMode } = useVideoFullscreenOrientation(focused);
@@ -796,7 +794,7 @@ const ProjectListScreen = ({
   };
 
   const getEditableClipProject = (clip) => {
-    const sourceProject = projects.find((item) => item.id === clip.projectId);
+    const sourceProject = visibleProjects.find((item) => item.id === clip.projectId);
     if (!sourceProject || sourceProject.status === "deleted") return null;
     const tag = sourceProject.tags?.find((item) => item.id === clip.id);
     return canEditRecordedTag(tag, {
@@ -1446,6 +1444,10 @@ const ProjectListScreen = ({
     if (!trimmedTitle) {
       return Alert.alert("エラー", "プロジェクト名を入力してください。");
     }
+    if (draftHighlightVideoIds.some((id) => !visibleVideoIds.has(id))) {
+      setDraftHighlightVideoIds(draftHighlightVideoIds.filter((id) => visibleVideoIds.has(id)));
+      return Alert.alert("動画を確認してください", "閲覧できなくなった動画を選択から外しました。");
+    }
     if (draftHighlightVideoIds.length === 0) {
       return Alert.alert("エラー", "動画を1件以上選択してください。");
     }
@@ -1488,12 +1490,9 @@ const ProjectListScreen = ({
   const handleOpenEditHighlightProject = (item) => {
     if (!checkViewingProjectEditAccess(activeTeamId)) return;
     editingHighlightTeamId.current = activeTeamId;
-    const activeVideoIds = new Set(activeProjects.map((project) => project.id));
     setEditingHighlightProject(item);
     setEditHighlightProjectTitle(item.title || "");
-    setEditHighlightVideoIds(
-      (item.videoIds || []).filter((videoId) => activeVideoIds.has(videoId)),
-    );
+    setEditHighlightVideoIds(item.videoIds || []);
     setExpandedHighlightEditTypes({});
     setExpandedHighlightEditMonths({});
     setIsHighlightProjectEditModalVisible(true);
@@ -1514,16 +1513,23 @@ const ProjectListScreen = ({
     if (!trimmedTitle) {
       return Alert.alert("エラー", "プロジェクト名を入力してください。");
     }
-    if (editHighlightVideoIds.length === 0) {
+    if (!activeTeamId || !editingHighlightProject) return;
+    // Preserve existing links the editor cannot see, including videos still loading.
+    const deletedIds = new Set(projects.filter((p) => p.status === "deleted").map((p) => p.id));
+    const originalIds = editingHighlightProject.videoIds || [];
+    const selected = new Set(editHighlightVideoIds);
+    const retained = originalIds.filter((id) =>
+      !deletedIds.has(id) && (!visibleVideoIds.has(id) || selected.has(id)));
+    const videoIds = [...new Set([...retained, ...editHighlightVideoIds.filter((id) => visibleVideoIds.has(id))])];
+    if (videoIds.length === 0) {
       return Alert.alert("エラー", "動画を1件以上選択してください。");
     }
-    if (!activeTeamId || !editingHighlightProject) return;
 
     setIsSavingHighlightProjectEdit(true);
     try {
       await updateHighlightProject(teamId, editingHighlightProject.id, {
         title: trimmedTitle,
-        videoIds: editHighlightVideoIds,
+        videoIds,
       });
       setIsHighlightProjectEditModalVisible(false);
       setEditingHighlightProject(null);
@@ -1571,9 +1577,31 @@ const ProjectListScreen = ({
     );
   };
 
+  const canChangeTagList = canEditTagGroups || userRole === "captain";
+  const canEditVideo = (project) => Boolean(
+    focused && activeTeamId && currentUserUid && user?.uid === currentUserUid &&
+    canViewVideo(project, userRole) && (!project.teamId || project.teamId === activeTeamId) &&
+    (canChangeTagList || (canCreateProject && project.createdBy === currentUserUid))
+  );
+  const editingProject = videoEdit && visibleProjects.find((p) => p.id === videoEdit.id);
+  const isEditModalVisible = Boolean(videoEdit && videoEdit.teamId === activeTeamId &&
+    videoEdit.uid === currentUserUid && videoEdit.manage === canManageProject &&
+    videoEdit.changeTags === canChangeTagList && canEditVideo(editingProject));
+
+  // Invalidate callbacks from an open dialog (including native delete confirmation).
+  useEffect(() => {
+    currentVideoEdit.current = isEditModalVisible ? videoEdit : null;
+    if (videoEdit && !isEditModalVisible) {
+      setVideoEdit(null);
+      if (focused && activeTeamId === videoEdit.teamId && currentUserUid === videoEdit.uid) {
+        Alert.alert("編集を終了しました", "動画の公開範囲や編集権限、削除状況を確認してください。");
+      }
+    }
+    return () => { currentVideoEdit.current = null; };
+  }, [videoEdit, isEditModalVisible, focused, activeTeamId, currentUserUid]);
+
   const shareProject = isEditModalVisible && canManageProject && videoLinkVisible === true
-    ? projects.find((project) => project.id === editingProject?.id)
-    : null;
+    ? editingProject : null;
   const shareUrl = inspectVideoUrl(shareProject?.videoUrl)?.canRegister
     ? shareProject.videoUrl.trim() : "";
 
@@ -1601,39 +1629,64 @@ const ProjectListScreen = ({
   };
 
   const handleOpenEditProject = (item) => {
-    setEditingProject(item);
-    setEditTitle(item.title);
+    if (!canEditVideo(item)) return;
+    setVideoEdit({ id: item.id, teamId: activeTeamId, uid: currentUserUid,
+      manage: canManageProject, changeTags: canChangeTagList,
+      title: item.title, tagGroupId: item.tagGroupId || null });
+    setEditTitle(item.title || "");
     setEditTagGroupId(item.tagGroupId || DEFAULT_TAG_GROUP_ID);
-    setIsEditModalVisible(true);
+  };
+
+  const closeVideoEdit = () => {
+    if (pendingVideoEdit.current !== videoEdit) setVideoEdit(null);
   };
 
   const handleSaveEditProject = async () => {
+    if (!videoEdit || currentVideoEdit.current !== videoEdit || pendingVideoEdit.current === videoEdit) return;
     if (!editTitle.trim()) {
       return Alert.alert("エラー", "動画名を入力してください。");
     }
 
-    const tagGroupFields = buildTagGroupProjectFields(editTagGroupId);
-
-    setProjects(
-      projects.map((p) =>
-        p.id === editingProject.id
-          ? { ...p, title: editTitle.trim(), ...tagGroupFields }
-          : p,
-      ),
-    );
-    setIsEditModalVisible(false);
-
+    const changes = {};
+    if (editTitle.trim() !== (videoEdit.title || "").trim()) changes.title = editTitle.trim();
+    const missingGroup = () => Alert.alert("タグリストを選び直してください", "選択したタグリストは削除されたか、利用できなくなりました。");
+    if (canChangeTagList && editTagGroupId !== (videoEdit.tagGroupId || DEFAULT_TAG_GROUP_ID)) {
+      if (!selectableTagGroups.some((group) => group.id === editTagGroupId)) return missingGroup();
+      Object.assign(changes, buildTagGroupProjectFields(editTagGroupId));
+    }
+    if (!Object.keys(changes).length) return closeVideoEdit();
+    pendingVideoEdit.current = videoEdit;
+    setSavingSession(videoEdit);
     try {
-      if (activeTeamId) {
-        await updateProject(activeTeamId, editingProject.id, {
-          title: editTitle.trim(),
-          ...tagGroupFields,
-        });
+      const result = await saveVideoProjectEdit(activeTeamId, videoEdit.id, changes, videoEdit,
+        (latest) => currentVideoEdit.current === videoEdit && canEditVideo(latest));
+      if (currentVideoEdit.current !== videoEdit) return;
+      if (result.status === "missing-group") return missingGroup();
+      if (result.status !== "saved") {
+        setVideoEdit(null);
+        return Alert.alert("保存できませんでした", result.status === "conflict"
+          ? "同じ項目がほかの人に変更されました。動画を開き直して最新の内容を確認してください。"
+          : "動画が削除されたか、編集できなくなりました。");
       }
-    } catch (e) {}
+      const applyChanges = (items) => items.map((p) =>
+        p.id === videoEdit.id ? { ...p, ...result.patch } : p);
+      setProjects(applyChanges);
+      setReferencedProjects(applyChanges);
+      setVideoEdit(null);
+    } catch {
+      if (currentVideoEdit.current === videoEdit) {
+        Alert.alert("保存できませんでした", "通信状況と編集権限を確認して、もう一度お試しください。");
+      }
+    } finally {
+      if (pendingVideoEdit.current === videoEdit) {
+        pendingVideoEdit.current = null;
+        setSavingSession(null);
+      }
+    }
   };
 
   const handleDeleteProjectFromEdit = () => {
+    if (!videoEdit || !canManageProject || currentVideoEdit.current !== videoEdit) return;
     Alert.alert(
       "削除の確認",
       `「${editingProject.title}」を削除しますか？\n（タグやメモなどのデータもすべて見えなくなります）`,
@@ -1643,9 +1696,10 @@ const ProjectListScreen = ({
           text: "削除する",
           style: "destructive",
           onPress: async () => {
+            if (currentVideoEdit.current !== videoEdit || pendingVideoEdit.current === videoEdit) return;
             const pid = editingProject.id;
-            setProjects(projects.filter((p) => p.id !== pid));
-            setIsEditModalVisible(false);
+            setProjects((items) => items.filter((p) => p.id !== pid));
+            setVideoEdit(null);
             try {
               if (activeTeamId) {
                 await deleteProject(activeTeamId, pid);
@@ -1692,9 +1746,10 @@ const ProjectListScreen = ({
             {item.title}
           </Text>
 
-          {canManageProject && (
+          {canEditVideo(item) && (
             <TouchableOpacity
               style={styles.editIconBtn}
+              accessibilityLabel={`「${item.title}」の動画を編集`}
               onPress={() => handleOpenEditProject(item)}
             >
               <Text style={styles.editIconText}>⚙️</Text>
@@ -1857,7 +1912,7 @@ const ProjectListScreen = ({
 
   const renderHighlightProjectItem = ({ item }) => {
     const videoIdSet = new Set(item.videoIds || []);
-    const selectedVideos = activeProjects.filter((p) => videoIdSet.has(p.id));
+    const selectedVideos = visibleProjects.filter((p) => videoIdSet.has(p.id));
     const previewTitle = selectedVideos.map((p) => p.title).join("、");
 
     return (
@@ -1963,7 +2018,7 @@ const ProjectListScreen = ({
   const handleConfirmNoteSelection = () => {
     if (!notePicker || !noteSelectionEnabled || !noteSelection.length) return;
     const forConversation = notePicker.purpose === "conversation";
-    const eligibleProjects = forConversation ? projects.filter((project) => project.participants !== "coach") : projects;
+    const eligibleProjects = forConversation ? visibleProjects.filter((project) => project.participants !== "coach") : visibleProjects;
     const available = buildNoteClips(eligibleProjects, { videoIds: eligibleProjects.map((p) => p.id) });
     const clips = noteSelection.filter((clip) => available.some((current) =>
       noteClipKey(current) === noteClipKey(clip) && current.sourceUrl === clip.sourceUrl &&
@@ -2998,7 +3053,7 @@ const ProjectListScreen = ({
         visible={isEditModalVisible}
         transparent={true}
         animationType="fade"
-        onRequestClose={() => setIsEditModalVisible(false)}
+        onRequestClose={closeVideoEdit}
       >
         <KeyboardAvoidingView
           behavior={Platform.OS === "ios" ? "padding" : "height"}
@@ -3015,37 +3070,42 @@ const ProjectListScreen = ({
             <TextInput
               style={styles.editProjectInput}
               value={editTitle}
+              editable={!savingVideoEdit}
               onChangeText={setEditTitle}
               placeholder="動画名"
             />
 
-            <Text style={styles.label}>タグリスト</Text>
-            <View style={styles.tagGroupSelector}>
-              {selectableTagGroups.map((group) => {
-                const isSelected = editTagGroupId === group.id;
-                return (
-                  <TouchableOpacity
-                    key={group.id}
-                    style={[
-                      styles.tagGroupOption,
-                      isSelected && styles.tagGroupOptionActive,
-                    ]}
-                    onPress={() => setEditTagGroupId(group.id)}
-                  >
-                    <Text
-                      style={[
-                        styles.tagGroupOptionText,
-                        isSelected && styles.tagGroupOptionTextActive,
-                      ]}
-                      numberOfLines={1}
-                    >
-                      {group.name}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-
+            {canChangeTagList && (
+              <>
+                <Text style={styles.label}>タグリスト</Text>
+                <View style={styles.tagGroupSelector}>
+                  {selectableTagGroups.map((group) => {
+                    const isSelected = editTagGroupId === group.id;
+                    return (
+                      <TouchableOpacity
+                        key={group.id}
+                        style={[
+                          styles.tagGroupOption,
+                          isSelected && styles.tagGroupOptionActive,
+                        ]}
+                        onPress={() => setEditTagGroupId(group.id)}
+                        disabled={savingVideoEdit}
+                      >
+                        <Text
+                          style={[
+                            styles.tagGroupOptionText,
+                            isSelected && styles.tagGroupOptionTextActive,
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {group.name}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </>
+            )}
             {Boolean(shareUrl) && (
               <View style={styles.videoLinkSection}>
                 <Text style={styles.label}>動画リンク</Text>
@@ -3061,27 +3121,37 @@ const ProjectListScreen = ({
               </View>
             )}
 
-            <TouchableOpacity
-              style={styles.editProjectDeleteBtn}
-              onPress={handleDeleteProjectFromEdit}
-            >
-              <Text style={styles.editProjectDeleteBtnText}>
-                🗑️ この動画を消去する
-              </Text>
-            </TouchableOpacity>
+            {canManageProject && (
+              <TouchableOpacity
+                style={styles.editProjectDeleteBtn}
+                onPress={handleDeleteProjectFromEdit}
+                disabled={savingVideoEdit}
+              >
+                <Text style={styles.editProjectDeleteBtnText}>
+                  🗑️ この動画を消去する
+                </Text>
+              </TouchableOpacity>
+            )}
 
+            {savingVideoEdit && slowVideoSave && (
+              <Text accessibilityLiveRegion="polite" style={styles.videoLinkHint}>
+                保存に時間がかかっています。通信状況を確認し、そのままお待ちください。
+              </Text>
+            )}
             <View style={styles.modalButtons}>
               <TouchableOpacity
                 style={styles.cancelBtn}
-                onPress={() => setIsEditModalVisible(false)}
+                disabled={savingVideoEdit}
+                onPress={closeVideoEdit}
               >
                 <Text style={styles.cancelBtnText}>キャンセル</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.submitBtn}
                 onPress={handleSaveEditProject}
+                disabled={savingVideoEdit}
               >
-                <Text style={styles.submitBtnText}>変更を保存</Text>
+                <Text style={styles.submitBtnText}>{savingVideoEdit ? "保存中…" : "変更を保存"}</Text>
               </TouchableOpacity>
             </View>
           </ScrollView>

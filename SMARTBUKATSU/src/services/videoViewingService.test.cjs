@@ -1413,13 +1413,29 @@ const viewingEditModal = e => walk(e.h.tree, node => node.type === "Modal" && no
 const viewingDeleteConfirmation = e => e.alerts.at(-1)[2].find(item => item.text === "削除する");
 
 for (const os of ["android", "ios"]) {
-  test(`${os}: viewing edit entry follows both permission flags while source video management stays restricted`, () => {
+  test(`${os}: a guardian cannot see coach videos but retains their existing playlist positions`, async () => {
+    const e = viewingEditorEnvironment(os, "guardian", { canEditTags: true });
+    e.props.projects = [video("hidden", { participants: "coach", title: "限定映像" }), ...e.props.projects];
+    e.project = { ...e.project, videoIds: ["hidden", "a"] };
+    e.props.highlightProjects = [e.project];
+    e.render();
+    assert.doesNotMatch(textOf(e.card()), /限定映像/);
+    e.open();
+    assert.doesNotMatch(textOf(viewingEditModal(e)), /限定映像/);
+    button({ tree: viewingEditModal(e) }, "b動画リンクあり").onPress(); e.render();
+    const save = button({ tree: viewingEditModal(e) }, "変更を保存").onPress();
+    assert.deepEqual(plain(e.writes[0].args[2].videoIds), ["hidden", "a", "b"]);
+    e.writes[0].resolve(); await save; e.render();
+    e.h.unmount();
+  });
+
+  test(`${os}: either permission enables viewing edits, but videos without a creator require tag editing for members and guardians`, () => {
     for (const role of ["member", "guardian"]) {
       for (const [canUploadVideos, canEditTags] of [[false, false], [true, false], [false, true], [true, true]]) {
         const e = viewingEditorEnvironment(os, role, { canUploadVideos, canEditTags });
         const gears = walk(e.card(), node => node.type === "TouchableOpacity" && textOf(node) === "⚙️");
         assert.equal(gears.length, canUploadVideos || canEditTags ? 1 : 0, `${role}: ${canUploadVideos}/${canEditTags}`);
-        assert.equal(walk(e.sourceCard, node => node.type === "TouchableOpacity" && textOf(node) === "⚙️").length, 0);
+        assert.equal(walk(e.sourceCard, node => node.type === "TouchableOpacity" && textOf(node) === "⚙️").length, canEditTags ? 1 : 0);
         if (gears.length) {
           gears[0].props.onPress(); e.render();
           assert.ok(viewingEditModal(e));

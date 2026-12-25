@@ -198,7 +198,7 @@ test("picker confirmation targets the originating note and rejects newly private
   const projects = fixture(), clips = buildNoteClips(projects, { videoIds: ["video"] });
   const calls = [];
   const context = vm.createContext({
-    noteSelectionEnabled: true, noteSelection: clips, projects, buildNoteClips, noteClipKey,
+    noteSelectionEnabled: true, noteSelection: clips, visibleProjects: projects, buildNoteClips, noteClipKey,
     notePicker: { returnKey: "original-note-route" }, activeTeamId: "team", selectedHighlightProjectId: "project",
     requestClipTransition: () => calls.push("stop"), setIsPlaying() {}, setHasReachedPlaylistEnd() {},
     setNoteSelection: (items) => { context.noteSelection = items; },
