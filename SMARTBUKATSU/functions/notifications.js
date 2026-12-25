@@ -1100,6 +1100,68 @@ const markNotificationRead = onCall(
   },
 );
 
+const markNotificationsRead = onCall(
+  { region: REGION, timeoutSeconds: 120, memory: "256MiB" },
+  async (request) => {
+    const uid = requireAuthenticatedUid(request);
+    const { expectedUid, mode, notificationIds } = request.data || {};
+    if (uid !== expectedUid) throw new HttpsError("permission-denied", "ログイン状態が変わりました。");
+    const all = mode === "all";
+    if (!all && (mode !== "selected" || !Array.isArray(notificationIds) ||
+        !notificationIds.length || notificationIds.length > 1000 ||
+        notificationIds.some(id => typeof id !== "string" || !/^[A-Za-z0-9_-]{1,500}$/.test(id)))) {
+      throw new HttpsError("invalid-argument", "通知を選択してください。");
+    }
+    const ids = all ? [] : [...new Set(notificationIds)];
+    const user = firestore.collection("users").doc(uid);
+    const history = user.collection("notifications");
+    const settings = user.collection("notificationPreferences").doc("default");
+    const summaryRef = user.collection("notificationState").doc("summary");
+    // Use Firestore commit times so even a delayed notification write stays unread.
+    const initial = await settings.get();
+    if (!initial.exists) throw new HttpsError("failed-precondition", "通知設定を取得できません。");
+    const cutoff = initial.readTime;
+    let cursor, updatedCount = 0;
+    for (let offset = 0; all || offset < ids.length; offset += 100) {
+      const page = await firestore.runTransaction(async transaction => {
+        let docs;
+        if (all) {
+          let query = history.where("readAt", "==", null).limit(100);
+          if (cursor) query = query.startAfter(cursor);
+          docs = (await transaction.get(query)).docs;
+        } else {
+          docs = await transaction.getAll(...ids.slice(offset, offset + 100).map(id => history.doc(id)));
+        }
+        const current = await transaction.get(settings);
+        if (!current.exists || !current.updateTime.isEqual(initial.updateTime)) {
+          throw new HttpsError("failed-precondition", "通知設定が変わりました。");
+        }
+        const preferences = current.data();
+        const targets = docs.filter(doc => {
+          if (!doc.exists || doc.createTime > cutoff) return false;
+          const item = doc.data();
+          return !item.readAt && !item.dismissedAt && shouldSendPush(preferences, item.category, item.teamId);
+        });
+        if (targets.length) {
+          const snapshot = await transaction.get(summaryRef);
+          let summary = await readNotificationSummary(transaction, user, snapshot);
+          const now = Timestamp.now();
+          for (const doc of targets) {
+            summary = adjustUnreadSummary(summary, doc.data(), -1);
+            transaction.update(doc.ref, { readAt: now, updatedAt: now });
+          }
+          transaction.set(summaryRef, { ...summary, updatedAt: now });
+        }
+        return { count: targets.length, last: docs.length === 100 ? docs[99] : null };
+      });
+      updatedCount += page.count;
+      cursor = page.last;
+      if (all && !cursor) break;
+    }
+    return { updatedCount };
+  },
+);
+
 const dismissNotification = onCall(
   { region: REGION, timeoutSeconds: 15, memory: "256MiB" },
   async (request) => {
@@ -1161,6 +1223,7 @@ module.exports = {
   unregisterPushToken,
   updateNotificationPreferences,
   markNotificationRead,
+  markNotificationsRead,
   dismissNotification,
   deleteExpiredNotifications,
 };

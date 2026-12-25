@@ -327,6 +327,19 @@ export async function markNotificationRead(notificationId) {
   await markRead({ notificationId });
 }
 
+export async function markNotificationsRead(expectedUid, ids = null) {
+  const call = httpsCallable(cloudFunctions, "markNotificationsRead", { timeout: 125000 });
+  let updatedCount = 0;
+  for (let offset = 0; offset < (ids === null ? 1 : ids.length); offset += 1000) {
+    if (!expectedUid || auth.currentUser?.uid !== expectedUid) throw new Error("ログイン状態が変わりました。");
+    const response = await call(ids === null
+      ? { expectedUid, mode: "all" }
+      : { expectedUid, mode: "selected", notificationIds: ids.slice(offset, offset + 1000) });
+    updatedCount += response.data.updatedCount;
+  }
+  return updatedCount;
+}
+
 export async function dismissNotification(notificationId) {
   const dismiss = httpsCallable(cloudFunctions, "dismissNotification");
   await dismiss({ notificationId });

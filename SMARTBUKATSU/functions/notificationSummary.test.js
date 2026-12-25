@@ -9,17 +9,20 @@ const { getVisibleUnreadSummary } = require("./notificationCore");
 function harness() {
   const documents = new Map(), stats = { queries: 0, writes: 0, retries: 0 };
   let conflict, queue = Promise.resolve();
-  const snapshot = ref => ({ ref, id: ref.id, exists: documents.has(ref.path), data: () => documents.get(ref.path) });
-  function reference(location, filters = [], limit = Infinity) {
+  const snapshot = ref => ({ ref, id: ref.id, exists: documents.has(ref.path), data: () => documents.get(ref.path),
+    readTime: 1000, createTime: documents.get(ref.path)?.commitTime ?? 900,
+    updateTime: { isEqual: () => true } });
+  function reference(location, filters = [], limit = Infinity, cursor = "") {
     return { path: location, id: location.split("/").at(-1),
       get parent() { return location.includes("/") ? reference(location.slice(0, location.lastIndexOf("/"))) : null; },
       doc: id => reference(`${location}/${id}`), collection: name => reference(`${location}/${name}`),
       where: (field, operator, value) => reference(location, [...filters, [field, operator, value]], limit),
       limit: count => reference(location, filters, count),
+      startAfter: doc => reference(location, filters, limit, doc.ref.path),
       async get() {
         if (location.split("/").length % 2 === 0) return snapshot(this);
         stats.queries++;
-        return { docs: [...documents.keys()].filter(key => key.startsWith(`${location}/`) &&
+        return { docs: [...documents.keys()].sort().filter(key => key > cursor && key.startsWith(`${location}/`) &&
           key.split("/").length === location.split("/").length + 1 &&
           filters.every(([field, operator, value]) => operator === "==" ? documents.get(key)[field] === value :
             documents.get(key)[field] <= value.toMillis())).slice(0, limit).map(key => snapshot(reference(key))) };
@@ -32,6 +35,7 @@ function harness() {
         for (let attempt = 0; attempt < 4; attempt++) {
           const reads = new Map(), writes = [];
           const result = await callback({
+            async getAll(...refs) { return Promise.all(refs.map(ref => this.get(ref))); },
             async get(ref) { assert.equal(writes.length, 0); reads.set(ref.path, JSON.stringify(documents.get(ref.path))); return ref.get(); },
             set: (ref, value) => writes.push(() => documents.set(ref.path, value)),
             create: (ref, value) => writes.push(() => documents.set(ref.path, value)),
@@ -71,6 +75,58 @@ function harness() {
   const summary = (uid = "a") => documents.get(`users/${uid}/notificationState/summary`);
   return { documents, stats, add, summary, request, api: module.exports, beforeCommit: hook => { conflict = hook; } };
 }
+
+function bulkFixture() {
+  const h = harness();
+  h.documents.set("users/a/notificationPreferences/default", {
+    masterEnabled: true, teamEnabled: { hidden: false }, categories: { mention: false },
+  });
+  h.read = (data = {}) => h.api.markNotificationsRead({ auth: { uid: "a" },
+    data: { expectedUid: "a", mode: "all", ...data } });
+  return h;
+}
+
+test("all reads past hidden pages, preserves new arrivals and other users, retries safely", async () => {
+  const h = bulkFixture();
+  for (let i = 0; i < 101; i++) h.add("hidden" + i, { teamId: "hidden" });
+  for (let i = 0; i < 300; i++) h.add("visible" + i);
+  h.add("mention", { category: "mention" });
+  h.add("new", { commitTime: 1001 });
+  h.add("deleted", { dismissedAt: 123 });
+  h.add("visible1", {}, "b");
+  assert.equal((await h.read()).updatedCount, 300);
+  assert.equal(h.summary().unreadTotal, 103);
+  assert.equal(h.summary().unreadByTeam.hidden, 101);
+  assert.equal(h.documents.get("users/b/notifications/visible1").readAt, null);
+  assert.equal(h.documents.get("users/a/notifications/new").readAt, null);
+  assert.equal((await h.read()).updatedCount, 0);
+});
+
+test("retry after a failed second page decrements only the remaining unread items", async () => {
+  const h = bulkFixture();
+  for (let i = 0; i < 130; i++) h.add("item" + i);
+  h.beforeCommit(() => h.beforeCommit(() => { throw new Error("interrupted"); }));
+  await assert.rejects(h.read(), /interrupted/);
+  assert.equal(h.summary().unreadTotal, 30);
+  assert.equal((await h.read()).updatedCount, 30);
+  assert.equal(h.summary().unreadTotal, 0);
+  assert.equal(h.summary().unreadByTeam.team, 0);
+});
+
+test("selected validates account and ids, skips missing, hidden, duplicate and already read", async () => {
+  const h = bulkFixture();
+  h.add("one"); h.add("two"); h.add("hidden", { teamId: "hidden" });
+  h.add("previous", { readAt: 123 });
+  await assert.rejects(h.api.markNotificationsRead({}), { code: "unauthenticated" });
+  await assert.rejects(h.read({ expectedUid: "b" }), { code: "permission-denied" });
+  await assert.rejects(h.read({ mode: "selected", notificationIds: ["../one"] }), { code: "invalid-argument" });
+  const request = { mode: "selected", notificationIds: ["one", "one", "hidden", "previous", "missing"] };
+  assert.equal((await h.read(request)).updatedCount, 1);
+  assert.equal((await h.read(request)).updatedCount, 0);
+  assert.equal(h.summary().unreadTotal, 2);
+  assert.equal(h.documents.get("users/a/notifications/previous").readAt, 123);
+  assert.equal(h.documents.get("users/a/notifications/two").readAt, null);
+});
 
 test("repair derives all unread buckets from history, preserves documents and runs once", async () => {
   const h = harness();
